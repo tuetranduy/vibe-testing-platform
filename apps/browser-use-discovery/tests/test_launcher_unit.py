@@ -425,3 +425,24 @@ def test_session_injection_stays_on_the_target_host():
     with pytest.raises(InjectionError):  # the page answered from another origin (a redirect off the host)
         inject_session(_FakeCdp(origin='http://evil.example'), {'cookies': [], 'origins': []},
                        'http://127.0.0.1:4599', 'http://127.0.0.1:4599/cart.html', timeout_s=0.5)
+
+
+def test_recovery_task_redacts_values_mentioned_in_the_step_text():
+    from discovery_service.runner import recovery_agent_inputs
+
+    start = {
+        'goal': 'A shopper applies the code TEA10-SECRET and orders 42 teas, not 2042.',
+        'done': ["Fill 'Promo code' with 'TEA10-SECRET'", 'Set quantity to 42'],
+        'failed': {'description': "Click 'Apply' after typing TEA10-SECRET", 'error': 'Field showed TEA10-SECRET'},
+        'remaining': [{'description': 'See TEA10-SECRET accepted', 'destructive': False}],
+        'values': [{'key': 'promo', 'field': 'Promo code', 'value': 'TEA10-SECRET'},
+                   {'key': 'qty', 'field': 'Quantity', 'value': '42'}],
+    }
+    start_url = 'http://127.0.0.1:4599/cart.html?code=TEA10-SECRET'
+    task, sensitive = recovery_agent_inputs(start, 'http://127.0.0.1:4599', start_url, live=False)
+    assert 'TEA10-SECRET' not in task
+    assert task.count('<secret:promo>') == 6  # goal, done, failed (x2), remaining, start URL
+    # A value under 4 characters is replaced only where it stands alone, as Browser Use redacts it.
+    assert 'orders <secret:qty> teas, not 2042' in task and 'Set quantity to <secret:qty>' in task
+    assert "type_secret('promo')" in task and "type_secret('qty')" in task
+    assert sensitive == {'http://127.0.0.1:4599': {'promo': 'TEA10-SECRET', 'qty': '42'}}

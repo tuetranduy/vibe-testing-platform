@@ -288,8 +288,13 @@ def recovery_agent_inputs(start: dict[str, Any], origin: str, start_url: str, *,
 
     Values reach the agent through Browser Use 1.0.6's ``sensitive_data`` (keyed by the value's key and scoped to the
     target origin): the model sees only names and <secret:key> placeholders and types a value with type_secret(key).
-    The task text is built from keys and field names only, never from a value."""
-    values = [v for v in start.get('values') or [] if isinstance(v, dict)
+    The task is built from keys and field names, and the step text, goal and start URL can still quote a value (a
+    recorded "Fill 'Promo' with 'X'"): the finished task goes through Browser Use's own redaction, which replaces each
+    value (and its encoded forms) with <secret:key>, a value under 4 characters only where it stands alone. Browser
+    Use 1.0.6 sends the task to the model as given."""
+    from browser_use.repl import redact
+
+    values =[v for v in start.get('values') or [] if isinstance(v, dict)
               and isinstance(v.get('key'), str) and v['key'] and isinstance(v.get('value'), str) and v['value']]
     secrets = {v['key']: v['value'] for v in values}
     fields = {v['key']: v.get('field') if isinstance(v.get('field'), str) else '' for v in values}
@@ -299,7 +304,7 @@ def recovery_agent_inputs(start: dict[str, Any], origin: str, start_url: str, *,
         [d for d in start.get('done') or [] if isinstance(d, str)], failed,
         [r for r in start.get('remaining') or [] if isinstance(r, dict)], list(secrets), live=live, fields=fields,
     )
-    return task, ({origin: secrets} if secrets else {})
+    return redact(task, secrets), ({origin: secrets} if secrets else {})
 
 
 class InjectionError(RuntimeError):
