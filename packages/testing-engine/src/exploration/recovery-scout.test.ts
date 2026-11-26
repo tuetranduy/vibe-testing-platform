@@ -150,6 +150,32 @@ describe("renderRoute", () => {
     expect(text).toContain("the value for email");
     expect(text).not.toContain("zed@example.com");
   });
+  const selectRoute = (count: number, reached: string): RecoveryRoute => ({
+    outcome: "found", reached,
+    steps: Array.from({ length: count }, (_, i) => ({
+      action: "select" as const, control: String(i).repeat(160), option: "o".repeat(80), path: "/a",
+    })),
+  }) as RecoveryRoute;
+  const untrimmed = (route: RecoveryRoute): number =>
+    ["Another tester found this way past the failed step, on this page:",
+      ...route.steps.map((st, i) => `${i + 1}. ${st.action} ${st.control} option '${st.option}'`),
+      `It reached: ${route.reached}`].join("\n").length;
+  it("trims reached before any control when only reached overflows", () => {
+    const route = selectRoute(7, "r".repeat(300));
+    expect(untrimmed(route)).toBeGreaterThan(2000);
+    const text = renderRoute(route);
+    expect(text.length).toBeLessThanOrEqual(2000);
+    route.steps.forEach((st, i) => expect(text).toContain(`${i + 1}. select ${st.control} option '${st.option}'`));
+    const reachedLine = text.split("\n").find((l) => l.startsWith("It reached: "))!;
+    expect(reachedLine.length).toBeLessThan("It reached: ".length + 300);
+  });
+  it("shortens the longest controls once reached is gone, keeping all 8 numbered steps", () => {
+    const route = selectRoute(8, "r".repeat(300));
+    expect(untrimmed(route)).toBeGreaterThan(2000);
+    const text = renderRoute(route);
+    expect(text.length).toBeLessThanOrEqual(2000);
+    for (let n = 1; n <= 8; n++) expect(text).toContain(`${n}. select `);
+  });
   it("keeps every numbered step of a worst-case route within 2000 characters", () => {
     const worst = {
       outcome: "found", reached: "r".repeat(300),
