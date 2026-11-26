@@ -62,6 +62,20 @@ describe("filterSession", () => {
     expect(session.cookies[0]!.name).toBe("c0");
     expect(RecoverySessionSchema.safeParse(session).success).toBe(true);
   });
+  it("drops a cookie with a 5000-char value and reports truncated", () => {
+    const { session, truncated } = filterSession({ cookies: [cookie("a.example", "big", "v".repeat(5000)), cookie("a.example", "ok")], origins: [] }, "a.example");
+    expect(session.cookies.map((c) => c.name)).toEqual(["ok"]);
+    expect(truncated).toBe(true);
+    expect(RecoverySessionSchema.safeParse(session).success).toBe(true);
+  });
+  it("drops a localStorage entry with a 5000-char value and reports truncated", () => {
+    const { session, truncated } = filterSession({
+      cookies: [], origins: [{ origin: "https://a.example", localStorage: [{ name: "big", value: "v".repeat(5000) }, { name: "ok", value: "1" }] }],
+    }, "a.example");
+    expect(session.origins[0]!.localStorage.map((e) => e.name)).toEqual(["ok"]);
+    expect(truncated).toBe(true);
+    expect(RecoverySessionSchema.safeParse(session).success).toBe(true);
+  });
   it("reports truncated: false when everything fits", () => {
     expect(filterSession({ cookies: [cookie("a.example")], origins: [] }, "a.example").truncated).toBe(false);
   });
@@ -80,6 +94,12 @@ describe("scoutValues", () => {
   });
   it("keeps testData:email", () => {
     expect(scoutValues([fill("testData", "email", "Email", "a@b.c")], [])).toEqual([{ key: "email", field: "Email", value: "a@b.c" }]);
+  });
+  it("drops a testData fill whose key a secret fill also used", () => {
+    expect(scoutValues([fill("secret", "token", "Token"), fill("testData", "token", "Token")], [" Other "])).toEqual([]);
+  });
+  it("skips an entry whose value exceeds 500 characters", () => {
+    expect(scoutValues([fill("testData", "bio", "Bio", "x".repeat(600))], [])).toEqual([]);
   });
   it("drops duplicate keys and returns at most 30 entries", () => {
     const fills = Array.from({ length: 40 }, (_, i) => fill("testData", `k${i}`, `F${i}`));
@@ -121,8 +141,23 @@ describe("renderRoute", () => {
     expect(text).toContain("It reached: Payment page");
     expect(text.length).toBeLessThanOrEqual(2000);
   });
-  it("never contains a value string from values", () => {
-    expect(renderRoute(route)).not.toContain("secret-value@example.com");
+  it("replaces a value echoed in control, option or reached with its key", () => {
+    const echoed = {
+      outcome: "found", reached: "Welcome zed@example.com",
+      steps: [{ action: "select", control: "combobox 'zed@example.com'", option: "zed@example.com", path: "/a" }],
+    } as RecoveryRoute;
+    const text = renderRoute(echoed, [{ key: "email", field: "Email", value: "zed@example.com" }]);
+    expect(text).toContain("the value for email");
+    expect(text).not.toContain("zed@example.com");
+  });
+  it("keeps every numbered step of a worst-case route within 2000 characters", () => {
+    const worst = {
+      outcome: "found", reached: "r".repeat(300),
+      steps: Array.from({ length: 8 }, () => ({ action: "click", control: "c".repeat(160), path: "/a" })),
+    } as RecoveryRoute;
+    const text = renderRoute(worst);
+    expect(text.length).toBeLessThanOrEqual(2000);
+    for (let n = 1; n <= 8; n++) expect(text).toContain(`${n}. click `);
   });
 });
 

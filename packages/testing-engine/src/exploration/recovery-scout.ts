@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 import {
   MAX_SCOUTS_PER_RUN,
   MAX_SESSION_BYTES,
+  RecoverySessionSchema,
   type PlannedStep,
   type RecoveryResult,
   type RecoveryRoute,
@@ -43,48 +44,55 @@ function cookieMatches(cookieDomain: string, host: string): boolean {
   return domain.startsWith(".") && isIP(host.replace(/^\[|\]$/g, "")) === 0 && bare.includes(".") && host.endsWith(`.${bare}`);
 }
 
-/** The session for the target host only, within `MAX_SESSION_BYTES`: all cookies first, then localStorage smallest first. */
+const fitsContract = (session: RecoverySession): boolean => RecoverySessionSchema.safeParse(session).success;
+
+/** The session for the target host only, within `MAX_SESSION_BYTES`: all cookies first, then localStorage smallest first. Anything the contract rejects is dropped. */
 export function filterSession(state: StorageStateLike, targetHost: string): { session: RecoverySession; truncated: boolean; cookieCount: number } {
   const host = targetHost.toLowerCase();
   const matched = state.cookies.filter((c) => cookieMatches(c.domain, host));
   const origin = state.origins.find((o) => hostOf(o.origin) === host);
   const entries = origin ? [...origin.localStorage].sort((a, b) => bytes(a) - bytes(b)) : [];
 
+  let truncated = false;
   const cookies: Cookie[] = [];
   for (const cookie of matched) {
-    if (cookies.length >= MAX_COOKIES || bytes({ cookies: [...cookies, cookie], origins: [] }) > MAX_SESSION_BYTES) break;
+    if (!fitsContract({ cookies: [cookie], origins: [] })) { truncated = true; continue; }
+    if (cookies.length >= MAX_COOKIES || bytes({ cookies: [...cookies, cookie], origins: [] }) > MAX_SESSION_BYTES) { truncated = true; break; }
     cookies.push(cookie);
   }
-  let truncated = cookies.length < matched.length;
 
   const kept: { name: string; value: string }[] = [];
-  if (!truncated && origin) {
-    for (const entry of entries) {
-      const candidate = { cookies, origins: [{ origin: origin.origin, localStorage: [...kept, entry] }] };
-      if (bytes(candidate) > MAX_SESSION_BYTES) break;
-      kept.push(entry);
+  if (origin && entries.length > 0) {
+    if (truncated) {
+      truncated = true;
+    } else {
+      for (const entry of entries) {
+        const candidate: RecoverySession = { cookies, origins: [{ origin: origin.origin, localStorage: [...kept, entry] }] };
+        if (!fitsContract({ cookies: [], origins: [{ origin: origin.origin, localStorage: [entry] }] })) { truncated = true; continue; }
+        if (bytes(candidate) > MAX_SESSION_BYTES) { truncated = true; break; }
+        kept.push(entry);
+      }
     }
-    truncated = kept.length < entries.length;
-  } else if (origin && entries.length > 0) {
-    truncated = true;
   }
   const session: RecoverySession = { cookies, origins: origin && kept.length > 0 ? [{ origin: origin.origin, localStorage: kept }] : [] };
   return { session, truncated, cookieCount: cookies.length };
 }
 
 const PASSWORD_LIKE = /pass(?:word|code|phrase)?|\bpin\b|\botp\b|one[- ]time|security code|cvv|cvc/i;
+const norm = (text: string): string => text.trim().toLowerCase();
 
-/** The non-secret fills on the golden path that may cross to the scout; at most 30. */
+/** The non-secret fills on the golden path that may cross to the scout; at most 30. A key any secret fill used never crosses. */
 export function scoutValues(
   fills: { source: "testData" | "secret" | "literal"; key: string; field: string; value: string }[],
   secretNames: string[],
 ): RecoveryScoutInput["values"] {
-  const secrets = new Set(secretNames.map((n) => n.toLowerCase()));
+  const secrets = new Set([...secretNames.map(norm), ...fills.filter((f) => f.source === "secret").map((f) => norm(f.key))]);
   const seen = new Set<string>();
   const values: RecoveryScoutInput["values"] = [];
   for (const fill of fills) {
-    if (fill.source === "secret" || secrets.has(fill.key.toLowerCase())) continue;
+    if (fill.source === "secret" || secrets.has(norm(fill.key))) continue;
     if (PASSWORD_LIKE.test(fill.field) || PASSWORD_LIKE.test(fill.key)) continue;
+    if (fill.key.length > 80 || fill.field.length > 160 || fill.value.length > 500) continue;
     if (seen.has(fill.key)) continue;
     seen.add(fill.key);
     values.push({ key: fill.key, field: fill.field, value: fill.value });
@@ -100,17 +108,50 @@ export function usableRoute(result: RecoveryResult): RecoveryRoute | null {
   return route;
 }
 
-/** Guidance for the replan. Names value keys, never values. */
-export function renderRoute(route: RecoveryRoute): string {
-  const steps = route.steps.map((step, i) => {
-    let text = `${step.action} ${step.control}`;
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Replaces every occurrence of a value with a pointer to its key (whole words for values under 4 characters). */
+function maskValues(text: string, values: RecoveryScoutInput["values"]): string {
+  let out = text;
+  for (const { key, value } of [...values].sort((a, b) => b.value.length - a.value.length)) {
+    if (value.length === 0) continue;
+    const body = escapeRegExp(value);
+    const pattern = value.length < 4 ? new RegExp(`(?<![\\w])${body}(?![\\w])`, "g") : new RegExp(body, "g");
+    out = out.replace(pattern, `the value for ${key}`);
+  }
+  return out;
+}
+
+const cut = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1)).trimEnd()}\u2026`);
+
+/** Guidance for the replan, at most 2000 characters. Values in the route's text are replaced by their keys. Whole steps survive. */
+export function renderRoute(route: RecoveryRoute, values: RecoveryScoutInput["values"] = []): string {
+  const controls = route.steps.map((step) => {
+    let text = `${step.action} ${maskValues(step.control, values)}`;
     if (step.action === "fill" && step.valueKey) text += ` with the value for ${step.valueKey}`;
-    else if (step.option) text += ` option '${step.option}'`;
-    return `${i + 1}. ${text}`;
+    else if (step.option) text += ` option '${maskValues(step.option, values)}'`;
+    return text;
   });
-  const lines = ["Another tester found this way past the failed step, on this page:", ...steps];
-  if (route.reached) lines.push(`It reached: ${route.reached}`);
-  return lines.join("\n").slice(0, MAX_GUIDANCE_CHARS);
+  let reached = route.reached ? maskValues(route.reached, values) : "";
+  const build = (): string => {
+    const lines = ["Another tester found this way past the failed step, on this page:", ...controls.map((t, i) => `${i + 1}. ${t}`)];
+    if (reached) lines.push(`It reached: ${reached}`);
+    return lines.join("\n");
+  };
+  for (let guard = 0; guard < 1000; guard++) {
+    const over = build().length - MAX_GUIDANCE_CHARS;
+    if (over <= 0) break;
+    if (reached) {
+      reached = reached.length - over > 20 ? cut(reached, reached.length - over) : "";
+      continue;
+    }
+    let longest = 0;
+    controls.forEach((t, i) => { if (t.length > controls[longest]!.length) longest = i; });
+    const target = controls[longest]!;
+    if (target.length <= 20) break;
+    controls[longest] = cut(target, Math.max(20, target.length - over));
+  }
+  return build();
 }
 
 /** Why no scout runs for this failed step, or null. The first matching reason wins. */
