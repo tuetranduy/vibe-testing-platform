@@ -506,6 +506,14 @@ class RecoveryRoute(BaseModel):
     reason: RouteReason | None = Field(default=None, description='For not_found/blocked: what stopped it')
     note: str | None = Field(default=None, description='Optional short explanation')
 
+    @model_validator(mode='after')
+    def _mirrors_ts_rules(self) -> 'RecoveryRoute':
+        if bool(self.steps) != (self.outcome == 'found'):
+            raise ValueError('a found route has steps; any other outcome has none')
+        if (self.outcome != 'found') != (self.reason is not None):
+            raise ValueError('only a route that was not found carries a reason')
+        return self
+
 
 def _opt_text(value: Any, limit: int, minimum: int) -> str | None:
     text = clean_text(value, limit)
@@ -513,9 +521,9 @@ def _opt_text(value: Any, limit: int, minimum: int) -> str | None:
 
 
 def sanitize_route(raw: Any, start_path: str, *, live: bool) -> RecoveryRoute | None:
-    """Untrusted agent output -> a bounded route. Steps that are invalid or unsafe are dropped, never repaired by
-    guessing. ``start_path`` stands in for a step whose path is absent. None when the route is unusable: an unknown
-    outcome, or ``found`` with no step left."""
+    """Untrusted agent output -> a bounded route, never repaired by guessing. None when it is unusable: an unknown
+    outcome, or a ``found`` route with no steps, more than 8, or any step that is invalid or unsafe (a partial
+    route would misreport where it ends). ``start_path`` is unused by steps; reserved for the caller's context."""
     if isinstance(raw, BaseModel):
         raw = raw.model_dump()
     if isinstance(raw, dict) and isinstance(raw.get('route'), dict):
@@ -528,23 +536,21 @@ def sanitize_route(raw: Any, start_path: str, *, live: bool) -> RecoveryRoute | 
     steps: list[RouteStep] = []
     if outcome == 'found':
         raw_steps = raw.get('steps')
-        for item in raw_steps[:MAX_ROUTE_STEPS * 2] if isinstance(raw_steps, list) else []:
+        if not isinstance(raw_steps, list) or not raw_steps or len(raw_steps) > MAX_ROUTE_STEPS:
+            return None
+        for item in raw_steps:  # one rejected step makes the whole route unusable: a gappy route would misreport `reached`
             if not isinstance(item, dict) or item.get('action') not in _ROUTE_ACTIONS:
-                continue
+                return None
             control = clean_text(item.get('control'), 160)
-            path = _route_path(item.get('path', start_path), live=live)
+            path = _route_path(item.get('path'), live=live)
             value_key = clean_text(item.get('valueKey', item.get('value_key')), 80) or None
             option = clean_text(item.get('option'), 80) or None
             if not control or path is None:
-                continue
+                return None
             if _INJECTION.search(' '.join(filter(None, [control, value_key, option]))) or unsafe_result(
                     ' '.join(filter(None, [control, option])), live):
-                continue
+                return None
             steps.append(RouteStep(action=item['action'], control=control, valueKey=value_key, option=option, path=path))
-            if len(steps) >= MAX_ROUTE_STEPS:
-                break
-        if not steps:
-            return None
     reason = raw.get('reason')
     if outcome != 'found':
         reason = reason if reason in _ROUTE_REASONS else 'no_route'
