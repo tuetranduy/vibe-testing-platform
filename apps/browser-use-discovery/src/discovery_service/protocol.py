@@ -353,7 +353,7 @@ class FrameError(ValueError):
     pass
 
 
-def encode_frame(kind: str, **fields: Any) -> bytes:
+def encode_frame(kind: str, /, **fields: Any) -> bytes:
     data = json.dumps({'t': kind, **fields}, separators=(',', ':'), ensure_ascii=True).encode()
     if len(data) >= MAX_FRAME_BYTES:
         raise FrameError(f'{kind} frame too large ({len(data)} bytes)')

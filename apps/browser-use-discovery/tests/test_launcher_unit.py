@@ -1,3 +1,4 @@
+import json
 import asyncio
 
 from discovery_service.launcher import Config, discover, docker_args
@@ -209,3 +210,218 @@ def test_agent_memory_is_configurable_within_fixed_choices():
     for bad in ('4g', '64m', 'unlimited', '-1'):
         with pytest.raises(ValueError):
             agent_memory(bad)
+
+
+# --- recovery jobs -----------------------------------------------------------------------------------------------------
+
+def _recovery_request(**overrides):
+    from discovery_service.protocol import RecoveryRequest
+
+    fields = {
+        'schemaVersion': 'recovery.v1', 'runId': 'r1', 'startUrl': 'http://127.0.0.1:4599/cart.html?step=promo',
+        'session': {
+            'cookies': [
+                {'name': 'sid', 'value': 'abc', 'domain': '127.0.0.1', 'path': '/', 'expires': -1, 'httpOnly': True,
+                 'secure': False, 'sameSite': 'Lax'},
+                {'name': 'other', 'value': 'x', 'domain': 'other.example', 'path': '/', 'expires': -1, 'httpOnly': False,
+                 'secure': False, 'sameSite': 'Lax'},
+            ],
+            'origins': [{'origin': 'http://127.0.0.1:4599', 'localStorage': [{'name': 'fixture-cart', 'value': '[]'}]}],
+        },
+        'goal': 'A shopper applies a promo code in the cart.',
+        'done': ["Open the cart page"],
+        'failed': {'description': "Click 'Apply promo'", 'error': 'No element matched'},
+        'remaining': [{'description': "Click 'Place order'", 'destructive': True},
+                      {'description': 'See the discounted total', 'destructive': False}],
+        'values': [{'key': 'promo', 'field': 'Promo code', 'value': 'TEA10-SECRET'}],
+        'timeoutSeconds': 30,
+    }
+    fields.update(overrides)
+    return RecoveryRequest.model_validate(fields)
+
+
+def _start_frame(request=None):
+    from discovery_service.broker import Broker, make_model
+    from discovery_service.launcher import Session, recovery_target
+
+    cfg = Config('http://127.0.0.1:4599/', 'scripted')
+    request = request or _recovery_request()
+    target = recovery_target(cfg, request.startUrl, bool(request.live))
+    return Session(cfg, request, target, Broker(make_model('scripted'))).start_frame()
+
+
+def test_build_recovery_task_lists_destructive_remaining_as_forbidden():
+    from discovery_service.runner import build_recovery_task
+
+    task = build_recovery_task(
+        'http://127.0.0.1:4599/cart.html', 'A shopper applies a promo code.', ['Open the cart'],
+        {'description': "Click 'Apply'", 'error': 'not found'},
+        [{'description': "Click 'Place order'", 'destructive': True}, {'description': 'See the total', 'destructive': False}],
+        [], live=False,
+    )
+    never = [line for line in task.splitlines() if line.startswith('- Never')]
+    assert len(never) == 1 and "Click 'Place order'" in never[0]
+    assert 'See the total' not in never[0]
+    assert 'place an order, pay, delete' in never[0]
+    assert 'Start at http://127.0.0.1:4599/cart.html.' in task
+
+
+def test_build_recovery_task_names_value_keys_not_values():
+    from discovery_service.runner import recovery_agent_inputs
+
+    frame = _start_frame()
+    task, sensitive = recovery_agent_inputs(frame, 'http://127.0.0.1:4599', 'http://127.0.0.1:4599/cart.html?step=promo', live=False)
+    assert "type_secret('promo')" in task and 'Promo code' in task
+    assert 'TEA10-SECRET' not in task
+    # Browser Use's sensitive_data, scoped to the target origin: the model only ever sees <secret:promo>.
+    assert sensitive == {'http://127.0.0.1:4599': {'promo': 'TEA10-SECRET'}}
+
+
+def test_recovery_start_frame_carries_session_and_no_focus():
+    frame = _start_frame()
+    assert frame['kind'] == 'recovery'
+    assert frame['path'] == '/cart.html' and frame['query'] == 'step=promo'
+    assert [c['name'] for c in frame['session']['cookies']] == ['sid']  # filtered to the target host
+    assert frame['session']['origins'][0]['localStorage'] == [{'name': 'fixture-cart', 'value': '[]'}]
+    assert frame['values'] == [{'key': 'promo', 'field': 'Promo code', 'value': 'TEA10-SECRET'}]
+    assert frame['failed'] == {'description': "Click 'Apply promo'", 'error': 'No element matched'}
+    assert frame['remaining'][0] == {'description': "Click 'Place order'", 'destructive': True}
+    assert 'focus' not in frame and 'snapshot' not in frame
+
+
+def test_recovery_start_frame_drops_another_origins_storage():
+    request = _recovery_request(session={'cookies': [], 'origins': [
+        {'origin': 'http://127.0.0.1:4600', 'localStorage': [{'name': 'k', 'value': 'v'}]}]})
+    assert _start_frame(request)['session'] == {'cookies': [], 'origins': []}
+
+
+def _fake_container(tmp_path, result: dict):
+    """A docker stand-in: `run` records the start frame and answers with the runner's result frame."""
+    (tmp_path / 'result.json').write_text(json.dumps({'t': 'result', 'result': result}) + '\n')
+    return _fake_docker(tmp_path, (
+        f'if [ "$1" = run ]; then IFS= read -r line; printf "%s\\n" "$line" > {tmp_path / "start.json"}; '
+        f'cat {tmp_path / "result.json"}; fi\nexit 0\n'
+    ))
+
+
+def test_recover_maps_agent_timeout_to_timeout_reason(tmp_path):
+    from discovery_service.launcher import recover
+
+    cfg = Config('http://127.0.0.1:4599/', 'scripted', docker=_fake_container(tmp_path, {'status': 'timeout', 'steps': 3}))
+    response, stats = asyncio.run(recover(_recovery_request(), cfg))
+    assert response.status == 'PARTIAL' and response.reason == 'timeout' and response.route is None
+    assert stats['reason'] == 'timeout'
+    assert json.loads((tmp_path / 'start.json').read_text())['t'] == 'start'
+    assert response.wire()['schemaVersion'] == 'recovery.v1'
+
+
+def _found(*controls):
+    return {'status': 'completed', 'success': True, 'steps': 4, 'output': {
+        'outcome': 'found', 'reached': 'The order summary', 'reason': None, 'note': None,
+        'steps': [{'action': 'click', 'control': c, 'valueKey': None, 'option': None, 'path': '/cart.html'} for c in controls],
+    }}
+
+
+def test_recover_returns_a_found_route(tmp_path):
+    from discovery_service.launcher import recover
+
+    cfg = Config('http://127.0.0.1:4599/', 'scripted', docker=_fake_container(tmp_path, _found("button 'Apply'")))
+    response, stats = asyncio.run(recover(_recovery_request(), cfg))
+    assert response.status == 'COMPLETED' and response.reason == 'ok', stats
+    assert response.route is not None and response.route.outcome == 'found'
+    assert [s.control for s in response.route.steps] == ["button 'Apply'"]
+    assert response.statistics is not None and stats['cleanup'] == 'ok'
+
+
+def test_recover_discards_route_matching_destructive_remaining_step(tmp_path):
+    from discovery_service.launcher import recover
+
+    for control in ("button 'Place order'", 'Button "PLACE  ORDER"', 'Place order button'):
+        cfg = Config('http://127.0.0.1:4599/', 'scripted',
+                     docker=_fake_container(tmp_path, _found("button 'Apply'", control)))
+        response, _ = asyncio.run(recover(_recovery_request(), cfg))
+        assert response.status == 'COMPLETED', control
+        assert response.route is not None
+        assert (response.route.outcome, response.route.reason, response.route.steps) == ('not_found', 'destructive_needed', []), control
+
+
+def test_recover_blocks_a_start_url_off_the_fixture_origin():
+    from discovery_service.launcher import recover
+
+    cfg = Config('http://127.0.0.1:4599/', 'scripted', docker='/nonexistent/docker')
+    for url in ('http://127.0.0.1:4600/cart.html', 'http://example.com/cart.html'):
+        response, stats = asyncio.run(recover(_recovery_request(startUrl=url), cfg))
+        assert response.status == 'BLOCKED' and response.reason == 'target_not_allowed' and stats['reason'] == 'target_not_allowed'
+    live = _recovery_request(startUrl='https://shop.example/checkout?step=2', live=True)
+    response, _ = asyncio.run(recover(live, cfg))  # live sites are off in this config
+    assert response.status == 'BLOCKED'
+
+
+def test_browser_use_private_cdp_api_exists():
+    """Session injection depends on Browser Use 1.0.6's private Browser._cdp(): fail loudly if it disappears."""
+    import functools
+    import inspect
+
+    from browser_use import Browser
+    from browser_use.browser import browser as browser_module
+
+    assert callable(getattr(Browser, '_cdp', None)), 'browser_use.Browser._cdp is gone: session injection needs it'
+    params = inspect.signature(browser_module._daemon_cdp).parameters
+    assert list(params)[:3] == ['name', 'method', 'session_id']
+    cdp = Browser('chromium', headless=True)._cdp()
+    assert isinstance(cdp, functools.partial) and cdp.func is browser_module._daemon_cdp
+
+
+class _FakeCdp:
+    def __init__(self, origin: str = 'http://127.0.0.1:4599', not_ready: int = 2) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.origin, self.not_ready, self.url = origin, not_ready, 'about:blank'
+
+    def __call__(self, method, session_id=None, **params):
+        self.calls.append((method, params))
+        if method == 'Page.navigate':
+            self.url, self.polls = params['url'], 0
+            return {'frameId': 'f'}
+        if method == 'Runtime.evaluate' and 'readyState' in params['expression']:
+            self.polls += 1
+            state = 'loading' if self.polls <= self.not_ready else 'complete'
+            return {'result': {'value': f'{self.origin} {state}'}}
+        return {'result': {}}
+
+
+def test_session_injection_stays_on_the_target_host():
+    import pytest
+
+    from discovery_service.runner import InjectionError, inject_session
+
+    session = {
+        'cookies': [
+            {'name': 'sid', 'value': 'abc', 'domain': '127.0.0.1', 'path': '/', 'expires': -1, 'httpOnly': True,
+             'secure': False, 'sameSite': 'Lax'},
+            {'name': 'kept', 'value': '1', 'domain': '127.0.0.1', 'path': '/', 'expires': 2000000000.0, 'httpOnly': False,
+             'secure': False, 'sameSite': 'Strict'},
+            {'name': 'off', 'value': 'x', 'domain': 'other.example', 'path': '/', 'expires': -1, 'httpOnly': False,
+             'secure': False, 'sameSite': 'Lax'},
+        ],
+        'origins': [{'origin': 'http://127.0.0.1:4599', 'localStorage': [{'name': 'k"1', 'value': "v'</script>"}]},
+                    {'origin': 'http://127.0.0.1:4600', 'localStorage': [{'name': 'no', 'value': 'no'}]}],
+    }
+    cdp = _FakeCdp()
+    counts = inject_session(cdp, session, 'http://127.0.0.1:4599', 'http://127.0.0.1:4599/cart.html?step=1')
+    assert counts == {'cookies': 2, 'items': 1}
+    cookies = next(p['cookies'] for m, p in cdp.calls if m == 'Storage.setCookies')
+    assert [c['name'] for c in cookies] == ['sid', 'kept']
+    assert 'expires' not in cookies[0] and cookies[1]['expires'] == 2000000000.0
+    assert cookies[0]['httpOnly'] is True and cookies[0]['sameSite'] == 'Lax'
+    navigations = [p['url'] for m, p in cdp.calls if m == 'Page.navigate']
+    assert navigations == ['http://127.0.0.1:4599/robots.txt', 'http://127.0.0.1:4599/cart.html?step=1']
+    sets = [p['expression'] for m, p in cdp.calls if m == 'Runtime.evaluate' and 'setItem' in p['expression']]
+    assert sets == [f'localStorage.setItem({json.dumps(chr(107) + chr(34) + "1")},{json.dumps(chr(118) + chr(39) + "</script>")})']
+    # the storage was written only after the same-origin document had loaded (polled, not slept)
+    first_set = next(i for i, (m, p) in enumerate(cdp.calls) if 'setItem' in p.get('expression', ''))
+    assert [p['expression'] for m, p in cdp.calls[:first_set] if m == 'Runtime.evaluate'][-1].count('readyState')
+    with pytest.raises(InjectionError):
+        inject_session(_FakeCdp(), session, 'http://127.0.0.1:4599', 'http://evil.example/cart.html')
+    with pytest.raises(InjectionError):  # the page answered from another origin (a redirect off the host)
+        inject_session(_FakeCdp(origin='http://evil.example'), {'cookies': [], 'origins': []},
+                       'http://127.0.0.1:4599', 'http://127.0.0.1:4599/cart.html', timeout_s=0.5)

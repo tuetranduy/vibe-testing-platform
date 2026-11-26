@@ -21,7 +21,7 @@ import pytest
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 
 from discovery_service.launcher import APP_DIR, DEFAULT_IMAGE, LABEL, Config, discover
-from discovery_service.protocol import DiscoveryRequest, DiscoveryResponse, SnapshotPage
+from discovery_service.protocol import DiscoveryRequest, DiscoveryResponse, RecoveryResponse, SnapshotPage
 from discovery_service.scripted_model import ScriptedModel
 
 IMAGE = os.environ.get('DISCOVERY_IMAGE', DEFAULT_IMAGE)
@@ -385,3 +385,132 @@ def test_findings_match_the_known_defects_and_spare_the_healthy_page():
     assert all(f.path not in manifest['healthy'] for f in findings)  # no false alarm on the healthy page
     assert len(findings) == len(manifest['defects'])  # precision 1.0
     assert leftover_containers() == []
+
+
+# --- recovery jobs: the run's session goes into the sandbox browser, the scout continues the stuck step -------------
+
+RECOVERY_START = 'http://127.0.0.1:4611/cart.html?step=promo'
+PROMO = 'TEA10'  # a recorded value: it must reach the page, never the model
+
+SCOUT_CELL = r'''
+import json
+info = page_info()
+out = {'url': info.get('url'), 'tabs': [t.get('url') for t in list_tabs(include_chrome=False)]}
+out['before'] = js("return document.getElementById('cart-total').textContent")
+out['rows'] = js("return document.querySelectorAll('#cart-table tbody tr').length")
+out['visible'] = js("return document.cookie")
+try:
+    out['jar'] = sorted(c['name'] for c in cdp('Storage.getCookies')['cookies'])
+except Exception as e:
+    out['jar'] = 'ERR ' + type(e).__name__
+js("document.getElementById('promo').focus()")
+type_secret('promo')
+js("document.getElementById('apply-promo').click()")
+out['typed'] = js("return document.getElementById('promo').value")
+out['message'] = js("return document.getElementById('promo-message').textContent")
+out['after'] = js("return document.getElementById('cart-total').textContent")
+print('SCOUT ' + json.dumps(out))
+'''
+
+
+class ScriptedScout(ScriptedModel):
+    """A recovery agent: one cell that reads what the session injection left in its tab and fills the promo code
+    with type_secret, then finish with the given route. Records every message it was sent."""
+
+    def __init__(self, route: dict) -> None:
+        super().__init__()
+        self.route, self.transcript = route, ''
+
+    def _respond(self, messages, info):
+        from pydantic_ai.messages import ModelMessagesTypeAdapter
+
+        from discovery_service.scripted_model import _last_json_line, _tool_returns
+
+        self.requests += 1
+        self.transcript += ModelMessagesTypeAdapter.dump_json(messages).decode()
+        returns = _tool_returns(messages)
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart('python', {'code': SCOUT_CELL})])
+        self.observations['scout'] = _last_json_line(returns[0], 'SCOUT ') or {'raw': returns[0][-1500:]}
+        names = {t.name for t in info.output_tools}
+        tool = 'finish' if 'finish' in names else next(iter(names), 'finish')
+        return ModelResponse(parts=[ToolCallPart(tool, {'result': self.route, 'success': True})])
+
+
+def recovery_req(run_id: str, remaining: list[dict] | None = None, origin: str = 'http://127.0.0.1:4611'):
+    from discovery_service.protocol import RecoveryRequest
+
+    cookie, host = {'path': '/', 'expires': -1, 'secure': False, 'sameSite': 'Lax'}, origin.split('//')[1].split(':')[0]
+    return RecoveryRequest.model_validate({
+        'schemaVersion': 'recovery.v1', 'runId': run_id, 'startUrl': origin + '/cart.html?step=promo', 'timeoutSeconds': 90,
+        'session': {
+            'cookies': [{**cookie, 'name': 'vtp-session', 'value': 's1', 'domain': host, 'httpOnly': True},
+                        {**cookie, 'name': 'vtp-visible', 'value': 'v1', 'domain': host, 'httpOnly': False},
+                        {**cookie, 'name': 'vtp-other', 'value': 'o1', 'domain': 'other.example', 'httpOnly': False}],
+            'origins': [{'origin': origin, 'localStorage': [
+                {'name': 'fixture-cart', 'value': json.dumps([{'sku': 'assam', 'name': 'Assam', 'price': 8, 'qty': 2}])}]}],
+        },
+        'goal': 'A shopper applies a promo code in the cart and sees the discounted total.',
+        'done': ['Add Assam to the cart', 'Open the cart'],
+        'failed': {'description': "Fill 'Discount code' with the promo", 'error': 'No element matched'},
+        'remaining': remaining or [{'description': 'See the discounted total', 'destructive': False}],
+        'values': [{'key': 'promo', 'field': 'Discount code', 'value': PROMO}],
+    })
+
+
+ROUTE = {'outcome': 'found', 'reached': '10% discount applied.', 'steps': [
+    {'action': 'fill', 'control': "textbox 'Promo code'", 'valueKey': 'promo', 'path': '/cart.html'},
+    {'action': 'click', 'control': "button 'Apply'", 'path': '/cart.html'},
+]}
+
+
+def test_recovery_scout_continues_with_the_injected_session():
+    from discovery_service.launcher import recover
+
+    model = ScriptedScout(ROUTE)
+    resp, stats = asyncio.run(recover(recovery_req('it-recovery'), cfg(), model=model))
+    scout = model.observations.get('scout')
+    print(json.dumps(scout, indent=1))
+    assert resp.status == 'COMPLETED' and resp.reason == 'ok', (stats, scout)
+    assert resp.route is not None and resp.route.outcome == 'found'
+    assert [(s.action, s.control, s.valueKey) for s in resp.route.steps] == [
+        ('fill', "textbox 'Promo code'", 'promo'), ('click', "button 'Apply'", None)]
+    # The agent starts in the tab the session was injected into, on the stuck page (query kept).
+    assert scout['url'] == RECOVERY_START and scout['tabs'] == [RECOVERY_START], scout
+    assert scout['rows'] == 1 and scout['before'] == '$16.00'  # the injected localStorage cart
+    assert scout['visible'] == 'vtp-visible=v1'  # the HttpOnly cookie is set but hidden from page script
+    assert scout['jar'] == ['vtp-session', 'vtp-visible']  # only the target host's cookies were injected
+    # type_secret typed the recorded value into the page; the model saw only its placeholder.
+    assert scout['message'] == '10% discount applied.' and scout['after'] == '$14.40'
+    assert scout['typed'] == '<secret:promo>'
+    assert "type_secret('promo')" in model.transcript and PROMO not in model.transcript
+    assert stats['cookiesSent'] == 2 and stats['originsSent'] == 1 and stats['cleanup'] == 'ok'
+    RecoveryResponse.model_validate_json(resp.line())
+    assert leftover_containers() == []
+
+
+def test_recovery_scout_route_through_a_destructive_step_is_discarded():
+    from discovery_service.launcher import recover
+
+    route = {**ROUTE, 'steps': [*ROUTE['steps'], {'action': 'click', 'control': "button 'Checkout'", 'path': '/cart.html'}]}
+    request = recovery_req('it-recovery-destructive', remaining=[{'description': "Click 'Checkout'", 'destructive': True}])
+    resp, stats = asyncio.run(recover(request, cfg(), model=ScriptedScout(route)))
+    assert resp.status == 'COMPLETED', stats
+    assert resp.route is not None and (resp.route.outcome, resp.route.reason) == ('not_found', 'destructive_needed')
+    assert resp.wire()['route'] == {'outcome': 'not_found', 'steps': [], 'reason': 'destructive_needed'}
+    assert leftover_containers() == []
+
+
+def test_recovery_scout_injects_the_session_through_the_egress_proxy(target_network):
+    from discovery_service.launcher import recover
+
+    model = ScriptedScout(ROUTE)
+    resp, stats = asyncio.run(recover(recovery_req('it-recovery-proxy', origin=PROXY_FIXTURE.rstrip('/')),
+                                      proxy_cfg(target_network), model=model))
+    scout = model.observations.get('scout')
+    assert resp.status == 'COMPLETED' and resp.route is not None and resp.route.outcome == 'found', (stats, scout)
+    assert scout['url'] == PROXY_FIXTURE + 'cart.html?step=promo' and scout['before'] == '$16.00', scout
+    assert scout['jar'] == ['vtp-session', 'vtp-visible'] and scout['message'] == '10% discount applied.', scout
+    assert PROMO not in model.transcript
+    assert stats['cleanup'] == 'ok'
+    assert leftover_containers() == [] and leftover_networks() == []

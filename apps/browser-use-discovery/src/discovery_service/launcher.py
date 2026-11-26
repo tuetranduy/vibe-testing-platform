@@ -1,7 +1,9 @@
 """One-shot launcher: the executable Node runs (via bin/browser-use-discovery).
 
 stdin:  one JSON line {"schemaVersion":"discovery.v1","runId":"...","targetUrl":"..."}
+        or a recovery job {"kind":"recovery","schemaVersion":"recovery.v1","runId":"...","startUrl":"...",...}
 stdout: one JSON line {"schemaVersion":"discovery.v1","runId":"...","status":"...","candidates":[...]}
+        (recovery: {"schemaVersion":"recovery.v1","runId":"...","status":"...","route":{...}})
 stderr: bounded JSON-lines diagnostics (progress, summary). Never page text, model output or agent code.
 
 For each run it starts a fresh, network-less, credential-less container (``runner.py``), brokers its model requests
@@ -27,9 +29,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from discovery_service.broker import Broker, BrokerRefused, is_zero_cost, make_model, make_run_model
-from discovery_service.policy import FixtureTarget, LiveTarget, PolicyError, fixture_paths, match_request
+from discovery_service.policy import (
+    FixtureTarget, LiveTarget, PolicyError, fixture_paths, match_request, normalize_live_url, normalize_url,
+)
 from discovery_service.protocol import (
     DEFAULT_JOB_SECONDS,
     MAX_FRAME_BYTES,
@@ -40,13 +45,21 @@ from discovery_service.protocol import (
     DiscoveryResponse,
     DiscoveryStatistics,
     FrameError,
+    RecoveryRemainingStep,
+    RecoveryRequest,
+    RecoveryResponse,
+    RecoveryRoute,
+    RecoverySession,
+    clean_text,
     decode_frame,
     encode_frame,
-    parse_request,
+    parse_job,
     clean_focus,
     sanitize_candidates,
     sanitize_findings,
+    sanitize_route,
 )
+from discovery_service.runner import cookie_on_host
 
 APP_DIR = Path(__file__).resolve().parents[2]
 SITE_DIR = APP_DIR / 'fixture' / 'site'
@@ -66,6 +79,7 @@ CLIENT_EXIT_GRACE_S = 3.0
 LABEL = 'vtp.browser-use-discovery'
 MAX_PROTOCOL_VIOLATIONS = 3
 HEARTBEAT_INTERVAL_S = 2.0
+DEFAULT_RECOVERY_SECONDS = 180  # the scout allowance when a recovery request sets none (contracts DEFAULT_RECOVERY_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -371,7 +385,7 @@ def reap_orphans(cfg: Config) -> int:
 
 
 class Session:
-    def __init__(self, cfg: Config, request: DiscoveryRequest, target: FixtureTarget | LiveTarget, broker: Broker,
+    def __init__(self, cfg: Config, request: DiscoveryRequest | RecoveryRequest, target: FixtureTarget | LiveTarget, broker: Broker,
                  on_progress: Callable[[int], None] | None = None, deadline: float | None = None) -> None:
         self.cfg, self.request, self.target, self.broker = cfg, request, target, broker
         self.deadline = deadline  # monotonic end of the caller's job budget, when it set one
@@ -421,7 +435,7 @@ class Session:
         except (OSError, ConnectionError, RuntimeError):
             return
 
-    async def _send(self, kind: str, **fields: Any) -> None:
+    async def _send(self, kind: str, /, **fields: Any) -> None:
         assert self.proc and self.proc.stdin
         self.proc.stdin.write(encode_frame(kind, **fields))
         await self.proc.stdin.drain()
@@ -432,16 +446,33 @@ class Session:
         left = self.deadline - time.monotonic() - STARTUP_RESERVE_S - DELIVERY_MARGIN_S
         return max(MIN_AGENT_TIMEOUT_S, min(float(MAX_JOB_SECONDS), left))
 
-    async def _serve(self) -> dict[str, Any] | None:
-        assert self.proc and self.proc.stdout
-        await self._send(
-            'start', host=self.target.host, port=self.target.port, path=self.target.path,
-            timeout_s=self.agent_timeout(),
+    def start_frame(self) -> dict[str, Any]:
+        """What the runner is told at start. A recovery job also carries the run's session (filtered to the target
+        host) and its values: sensitive, so they go only into this frame, never into a log."""
+        frame: dict[str, Any] = {
+            'host': self.target.host, 'port': self.target.port, 'path': self.target.path,
+            'timeout_s': self.agent_timeout(),
             **({'proxy': f'http://{EGRESS_ALIAS}:{EGRESS_PORT}'} if self.proxy_mode else {}),
             **({'scheme': 'https', 'spki': self.spki} if self.live else {}),
-            **({'snapshot': [page.model_dump() for page in self.request.snapshot]} if self.request.snapshot else {}),
-            **({'focus': focus} if (focus := clean_focus(self.request.focus)) else {}),
-        )
+        }
+        request = self.request
+        if isinstance(request, RecoveryRequest):
+            return {
+                **frame, 'kind': 'recovery', 'query': urlsplit(request.startUrl).query,
+                'session': session_for(request.session, self.target).model_dump(mode='json'),
+                'goal': request.goal, 'done': list(request.done), 'failed': request.failed.model_dump(),
+                'remaining': [step.model_dump() for step in request.remaining],
+                'values': [value.model_dump() for value in request.values],
+            }
+        return {
+            **frame,
+            **({'snapshot': [page.model_dump() for page in request.snapshot]} if request.snapshot else {}),
+            **({'focus': focus} if (focus := clean_focus(request.focus)) else {}),
+        }
+
+    async def _serve(self) -> dict[str, Any] | None:
+        assert self.proc and self.proc.stdout
+        await self._send('start', **self.start_frame())
         while True:
             try:
                 line = await self.proc.stdout.readuntil(b'\n')
@@ -598,6 +629,61 @@ def to_response(run_id: str, outcome: dict[str, Any] | None, known: frozenset[st
     return DiscoveryResponse(runId=run_id, status='FAILED', reason='agent_error'), 'agent_error'
 
 
+def _make_broker(model: Any, run_model: Any, cfg: Config) -> Broker:
+    """Raises ValueError, ImportError or RuntimeError (Pydantic AI's UserError for a provider whose key is not set,
+    e.g. DEEPSEEK_API_KEY) when no model can be built: the caller answers BLOCKED / model_not_configured."""
+    chosen = model if model is not None else make_run_model(run_model) if run_model else make_model(cfg.model)
+    return Broker(chosen)
+
+
+async def _check_network(cfg: Config, target: FixtureTarget | LiveTarget) -> bool:
+    try:
+        await asyncio.to_thread(check_live_network if target.live else check_target_mode, cfg)
+    except ConfigError as e:
+        diag('discovery.config_error', code=str(e)[:80])
+        return False
+    return True
+
+
+async def _run_session(session: Session, deadline: float) -> tuple[dict[str, Any] | None, bool]:
+    """The container's outcome and whether the caller's budget ran out first. Raises CancelledError (after removing
+    the container) and OSError (Docker unavailable)."""
+    try:
+        return await asyncio.wait_for(session.run(), max(1.0, deadline - time.monotonic())), False
+    except TimeoutError:
+        await asyncio.shield(session.aclose())
+        return None, True
+    except asyncio.CancelledError:
+        await asyncio.shield(session.aclose())
+        raise
+
+
+def _statistics(session: Session, broker: Broker, outcome: dict[str, Any] | None, started: float,
+                zero_cost: bool) -> DiscoveryStatistics:
+    reported_steps = (outcome or {}).get('steps')
+    steps = max(session.steps, reported_steps if type(reported_steps) is int and 0 <= reported_steps <= broker.requests + 1 else 0)
+    return DiscoveryStatistics(
+        agentSteps=steps, modelRequests=broker.requests,
+        inputTokens=min(broker.usage['input'], 100_000_000), outputTokens=min(broker.usage['output'], 1_000_000),
+        durationMs=min(int((time.monotonic() - started) * 1000), MAX_JOB_DURATION_MS),
+        modelCostUsd=0 if zero_cost else broker.estimated_cost_usd,
+        protocolViolations=min(session.violations, 1000),
+        blockedDestinations=None if session.blocked is None else min(session.blocked[0], 100_000),
+        blockedByReason=None if session.blocked is None else {k: min(v, 100_000) for k, v in session.blocked[1].items()},
+        peakMemoryBytes=session.peak_memory,
+    )
+
+
+def _stats(reason: str, statistics: DiscoveryStatistics, session: Session, target: FixtureTarget | LiveTarget) -> dict[str, Any]:
+    return {
+        'reason': reason,
+        **statistics.model_dump(),
+        'cleanup': 'ok' if session.cleanup_ok is not False else 'failed',
+        **({'blockedByReason': session.blocked[1]} if session.blocked else {}),
+        **({'livePages': len(session.pages)} if target.live else {}),
+    }
+
+
 async def discover(request: DiscoveryRequest, cfg: Config, model: Any = None,
                    on_progress: Callable[[int], None] | None = None) -> tuple[DiscoveryResponse, dict[str, Any]]:
     """Library entry (tests pass a model object). Returns the wire response and safe statistics."""
@@ -608,14 +694,10 @@ async def discover(request: DiscoveryRequest, cfg: Config, model: Any = None,
         return DiscoveryResponse(runId=request.runId, status='BLOCKED', reason='target_not_allowed'), {'reason': 'target_not_allowed'}
     if request.snapshot and cfg.target_mode != 'bundled':
         return DiscoveryResponse(runId=request.runId, status='BLOCKED', reason='target_not_allowed'), {'reason': 'snapshot_requires_offline_mode'}
-    try:
-        await asyncio.to_thread(check_live_network if target.live else check_target_mode, cfg)
-    except ConfigError as e:
-        diag('discovery.config_error', code=str(e)[:80])
+    if not await _check_network(cfg, target):
         return DiscoveryResponse(runId=request.runId, status='BLOCKED', reason='target_not_allowed'), {'reason': 'target_mode'}
     try:
-        chosen = model if model is not None else make_run_model(request.model) if request.model else make_model(cfg.model)
-        broker = Broker(chosen)
+        broker = _make_broker(model, request.model, cfg)
     # RuntimeError: Pydantic AI's UserError for a provider whose key is not set (e.g. DEEPSEEK_API_KEY). Without it
     # here, a missing key escaped to the job service and was reported as an agent crash (FAILED / agent_error).
     except (ValueError, ImportError, RuntimeError) as e:
@@ -626,14 +708,9 @@ async def discover(request: DiscoveryRequest, cfg: Config, model: Any = None,
     deadline = started + limit
     await asyncio.to_thread(reap_orphans, cfg)
     session = Session(cfg, request, target, broker, on_progress, deadline)
-    deadline_hit = False
     try:
-        outcome = await asyncio.wait_for(session.run(), max(1.0, deadline - time.monotonic()))
-    except TimeoutError:
-        await asyncio.shield(session.aclose())
-        outcome, deadline_hit = None, True
+        outcome, deadline_hit = await _run_session(session, deadline)
     except asyncio.CancelledError:
-        await asyncio.shield(session.aclose())
         return DiscoveryResponse(runId=request.runId, status='CANCELLED', reason='cancelled'), {'reason': 'cancelled'}
     except OSError:
         return DiscoveryResponse(runId=request.runId, status='FAILED', reason='docker_unavailable'), {'reason': 'docker_unavailable'}
@@ -645,51 +722,172 @@ async def discover(request: DiscoveryRequest, cfg: Config, model: Any = None,
     response, reason = to_response(request.runId, outcome, known, live=target.live)
     if deadline_hit:
         reason = response.reason = 'hard_deadline'
-    reported_steps = (outcome or {}).get('steps')
-    steps = max(session.steps, reported_steps if type(reported_steps) is int and 0 <= reported_steps <= broker.requests + 1 else 0)
-    statistics = DiscoveryStatistics(
-        agentSteps=steps, modelRequests=broker.requests,
-        inputTokens=min(broker.usage['input'], 100_000_000), outputTokens=min(broker.usage['output'], 1_000_000),
-        durationMs=min(int((time.monotonic() - started) * 1000), MAX_JOB_DURATION_MS),
-        modelCostUsd=0 if model is None and not request.model and is_zero_cost(cfg.model) else broker.estimated_cost_usd,
-        protocolViolations=min(session.violations, 1000),
-        blockedDestinations=None if session.blocked is None else min(session.blocked[0], 100_000),
-        blockedByReason=None if session.blocked is None else {k: min(v, 100_000) for k, v in session.blocked[1].items()},
-        peakMemoryBytes=session.peak_memory,
-    )
+    statistics = _statistics(session, broker, outcome, started,
+                             zero_cost=model is None and not request.model and is_zero_cost(cfg.model))
     response.statistics = statistics
-    stats = {
-        'reason': reason,
-        **statistics.model_dump(),
-        'cleanup': 'ok' if session.cleanup_ok is not False else 'failed',
-        **({'blockedByReason': session.blocked[1]} if session.blocked else {}),
-        **({'livePages': len(session.pages)} if target.live else {}),
+    return response, _stats(reason, statistics, session, target)
+
+
+# --- recovery jobs -----------------------------------------------------------------------------------------------------
+
+_QUERY = re.compile(r"[A-Za-z0-9._~%!$&'()*+,;=:@/?-]{0,2048}")
+
+
+def recovery_target(cfg: Config, start_url: str, live: bool) -> FixtureTarget | LiveTarget:
+    """The stuck page: any page on the configured fixture's origin, or (live sites on) a public HTTPS page. Unlike a
+    discovery target it may carry a query; the path rules are the same. Raises PolicyError."""
+    base, _, query = start_url.partition('?')
+    if '#' in start_url or not _QUERY.fullmatch(query):
+        raise PolicyError('startUrl has an invalid query')
+    if live:
+        if not cfg.live_sites:
+            raise PolicyError('live sites are not enabled')
+        return normalize_live_url(base)
+    want, got = normalize_url(cfg.fixture_url), normalize_url(base)
+    if (got.host, got.port) != (want.host, want.port):
+        raise PolicyError('startUrl is not on the configured fixture')
+    return got
+
+
+def session_for(session: RecoverySession, target: FixtureTarget | LiveTarget) -> RecoverySession:
+    """Only what belongs to the target host: its cookies and its origin's localStorage (the runner checks again)."""
+    return RecoverySession(
+        cookies=[c for c in session.cookies if cookie_on_host(c.domain, target.host)],
+        origins=[o for o in session.origins if o.origin.lower() == target.origin],
+    )
+
+
+_QUOTES = str.maketrans({'‘': "'", '’': "'", '“': "'", '”': "'", '"': "'", '`': "'"})
+
+
+def _normalized(text: str) -> str:
+    return ' '.join(clean_text(text, 500).translate(_QUOTES).lower().split())
+
+
+def _labels(text: str) -> set[str]:
+    """The quoted labels in a control or step description, or the whole text when nothing is quoted."""
+    quoted = {q.strip() for q in re.findall(r"'([^']+)'", text) if q.strip()}
+    return quoted or {text}
+
+
+def _mentions(label: str, text: str) -> bool:
+    return len(label) >= 2 and re.search(r'(?<!\w)' + re.escape(label) + r'(?!\w)', text) is not None
+
+
+def needs_destructive_step(route: RecoveryRoute, remaining: list[RecoveryRemainingStep]) -> bool:
+    """A reported step whose control names a destructive remaining step (case, whitespace and quote style ignored)."""
+    forbidden = [_normalized(r.description) for r in remaining if r.destructive]
+    for step in route.steps:
+        control = _normalized(step.control)
+        for description in forbidden:
+            if any(_mentions(label, control) for label in _labels(description)) or any(
+                    _mentions(label, description) for label in _labels(control)):
+                return True
+    return False
+
+
+def to_recovery_response(request: RecoveryRequest, outcome: dict[str, Any] | None,
+                         target: FixtureTarget | LiveTarget) -> tuple[RecoveryResponse, str]:
+    run_id = request.runId
+    if outcome is None:
+        return RecoveryResponse(runId=run_id, status='FAILED', reason='no_result'), 'no_result'
+    status = outcome.get('status')
+    if status == 'cancelled':
+        return RecoveryResponse(runId=run_id, status='CANCELLED', reason='cancelled'), 'cancelled'
+    if status == 'completed':
+        route = sanitize_route(outcome.get('output'), target.path, live=target.live)
+        if route is None or (route.outcome == 'found' and outcome.get('success') is False):
+            return RecoveryResponse(runId=run_id, status='PARTIAL', reason='no_valid_candidates'), 'no_valid_candidates'
+        if route.outcome == 'found' and needs_destructive_step(route, request.remaining):
+            # The scout never performs a destructive step; a route through one is not a way past the stuck step.
+            route = RecoveryRoute(outcome='not_found', reason='destructive_needed')
+        return RecoveryResponse(runId=run_id, status='COMPLETED', reason='ok', route=route), 'ok'
+    if status == 'timeout':  # like discovery: only COMPLETED carries a route
+        return RecoveryResponse(runId=run_id, status='PARTIAL', reason='timeout'), 'timeout'
+    if status == 'max_steps':
+        return RecoveryResponse(runId=run_id, status='PARTIAL', reason='max_steps'), 'max_steps'
+    return RecoveryResponse(runId=run_id, status='FAILED', reason='agent_error'), 'agent_error'
+
+
+async def recover(request: RecoveryRequest, cfg: Config, model: Any = None,
+                  on_progress: Callable[[int], None] | None = None) -> tuple[RecoveryResponse, dict[str, Any]]:
+    """Library entry for a recovery job, beside ``discover``: the same container, egress proxy, broker, heartbeat and
+    cancellation. Returns the wire response and safe statistics (counts and codes; never the URL, session or values)."""
+    started = time.monotonic()
+    try:
+        target = recovery_target(cfg, request.startUrl, bool(request.live))
+    except PolicyError:
+        return RecoveryResponse(runId=request.runId, status='BLOCKED', reason='target_not_allowed'), {'reason': 'target_not_allowed'}
+    if not await _check_network(cfg, target):
+        return RecoveryResponse(runId=request.runId, status='BLOCKED', reason='target_not_allowed'), {'reason': 'target_mode'}
+    try:
+        broker = _make_broker(model, request.model, cfg)
+    except (ValueError, ImportError, RuntimeError) as e:
+        diag('discovery.config_error', code=type(e).__name__)
+        return RecoveryResponse(runId=request.runId, status='BLOCKED', reason='model_not_configured'), {'reason': 'model_not_configured'}
+    deadline = started + float(request.timeoutSeconds or DEFAULT_RECOVERY_SECONDS)
+    await asyncio.to_thread(reap_orphans, cfg)
+    session = Session(cfg, request, target, broker, on_progress, deadline)
+    try:
+        outcome, deadline_hit = await _run_session(session, deadline)
+    except asyncio.CancelledError:
+        return RecoveryResponse(runId=request.runId, status='CANCELLED', reason='cancelled'), {'reason': 'cancelled'}
+    except OSError:
+        return RecoveryResponse(runId=request.runId, status='FAILED', reason='docker_unavailable'), {'reason': 'docker_unavailable'}
+    response, reason = to_recovery_response(request, outcome, target)
+    if deadline_hit:
+        reason = response.reason = 'hard_deadline'
+    statistics = _statistics(session, broker, outcome, started,
+                             zero_cost=model is None and not request.model and is_zero_cost(cfg.model))
+    response.statistics = statistics
+    sent = session_for(request.session, target)
+    return response, {
+        **_stats(reason, statistics, session, target),
+        'routeSteps': len(response.route.steps) if response.route else 0,
+        'cookiesSent': len(sent.cookies), 'originsSent': len(sent.origins), 'valuesSent': len(request.values),
     }
-    return response, stats
 
 
-def _write(response: DiscoveryResponse) -> None:
+def _write(response: DiscoveryResponse | RecoveryResponse) -> None:
     data = response.line().encode()
     os.write(1, data)
+
+
+def _is_recovery(raw: bytes) -> bool:
+    try:
+        probe = json.loads(raw.decode('utf-8', errors='replace'))
+    except ValueError:
+        return False
+    return isinstance(probe, dict) and probe.get('kind') == 'recovery'
 
 
 async def _main_async(raw: bytes, cfg: Config) -> int:
     loop = asyncio.get_running_loop()
     try:
-        request = parse_request(raw)
+        request = parse_job(raw)
     except ValueError:
-        _write(DiscoveryResponse(runId='invalid', status='FAILED', reason='invalid_request'))
-        diag('discovery.summary', status='FAILED', reason='invalid_request')
+        if _is_recovery(raw[:MAX_STDIN_BYTES]):
+            _write(RecoveryResponse(runId='invalid', status='FAILED', reason='invalid_request'))
+            diag('recovery.summary', status='FAILED', reason='invalid_request')
+        else:
+            _write(DiscoveryResponse(runId='invalid', status='FAILED', reason='invalid_request'))
+            diag('discovery.summary', status='FAILED', reason='invalid_request')
         return 2
-    task = asyncio.ensure_future(discover(request, cfg))
+    recovery = isinstance(request, RecoveryRequest)
+    task = asyncio.ensure_future(recover(request, cfg) if recovery else discover(request, cfg))
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         loop.add_signal_handler(sig, task.cancel)
     try:
         response, stats = await task
     except asyncio.CancelledError:
-        response, stats = DiscoveryResponse(runId=request.runId, status='CANCELLED', reason='cancelled'), {'reason': 'cancelled'}
+        cancelled = RecoveryResponse if recovery else DiscoveryResponse
+        response, stats = cancelled(runId=request.runId, status='CANCELLED', reason='cancelled'), {'reason': 'cancelled'}
     _write(response)
-    diag('discovery.summary', runId=request.runId, status=response.status, candidates=len(response.candidates), **stats)
+    if isinstance(response, RecoveryResponse):  # counts and codes only: never the start URL, session or values
+        diag('recovery.summary', runId=request.runId, status=response.status,
+             outcome=response.route.outcome if response.route else None, **stats)
+    else:
+        diag('discovery.summary', runId=request.runId, status=response.status, candidates=len(response.candidates), **stats)
     return 143 if response.status == 'CANCELLED' else 0
 
 
