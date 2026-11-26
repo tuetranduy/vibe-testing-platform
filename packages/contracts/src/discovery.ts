@@ -80,7 +80,7 @@ export const DiscoveryInputSchema = z.strictObject({
 });
 export type DiscoveryInput = z.infer<typeof DiscoveryInputSchema>;
 
-const candidateText = (min: number, max: number) =>
+export const candidateText = (min: number, max: number) =>
   z.string().trim().min(min).max(max).refine((value) => !/[\p{Cc}\p{Cf}]/u.test(value), "Use plain text");
 
 const DiscoveryCandidateSchema = z.strictObject({
