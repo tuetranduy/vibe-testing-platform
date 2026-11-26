@@ -336,3 +336,19 @@ def test_recovery_result_polls_like_discovery_and_keys_are_per_kind():
         assert get(client, BASE + '/run_fixture').json().get('result') is None
         assert delete(client, BASE + '/run_fixture').json()['result']['schemaVersion'] == 'discovery.v1'
         assert get(client, path).json()['result']['status'] == 'FAILED'
+
+
+def test_recovery_non_ascii_body_under_16kb_is_accepted_and_deep_nesting_is_422():
+    goal = 'Hoàn tất thanh toán với tư cách khách. ' * 150  # ~6 KB raw, far larger once escaped
+    body = {**RECOVERY, 'goal': goal[:1000], 'done': ['Mở giỏ hàng ' * 20] * 5,
+            'session': {'cookies': [], 'origins': [{'origin': FIXTURE.rstrip('/'), 'localStorage': [{'name': 'n', 'value': 'ệ' * 3000}]}]}}
+    with TestClient(create_app(Config(FIXTURE, 'scripted'), SECRET, runner=hang, recover_runner=hang)) as client:
+        raw = json.dumps(body, ensure_ascii=False).encode()
+        assert 5300 < len(raw) < 16 * 1024 < len(json.dumps(body).encode())
+        response = client.post(RECOVERIES, content=raw, headers={
+            **headers('POST', RECOVERIES, raw, key='run_fixture:recovery.v1'), 'content-type': 'application/json'})
+        assert response.status_code == 202
+    with TestClient(create_app(Config(FIXTURE, 'scripted'), SECRET, runner=hang, recover_runner=hang)) as client:
+        deep = b'[' * 7000 + b']' * 7000
+        response = client.post(RECOVERIES, content=deep, headers=headers('POST', RECOVERIES, deep, key='run_fixture:recovery.v1'))
+        assert response.status_code == 422

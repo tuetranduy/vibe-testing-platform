@@ -11,7 +11,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import hashlib
 import hmac
-import json
 import os
 import re
 import subprocess
@@ -206,13 +205,6 @@ def create_app(config: Config, secret: str, *, runner=discover, recover_runner=r
             return JSONResponse({}, 408)
         return bytes(raw)
 
-    def parse_recovery(raw: bytes) -> RecoveryRequest:
-        """The body is RecoveryScoutInputSchema JSON, with or without the client's ``kind``: the path says it."""
-        body = json.loads(raw)
-        if not isinstance(body, dict):
-            raise ValueError('expected an object')
-        return parse_recovery_request(json.dumps({'kind': 'recovery', **body}).encode())
-
     async def submit(request: Request) -> JSONResponse:
         parts = credentials(request)
         if parts is None:
@@ -225,11 +217,11 @@ def create_app(config: Config, secret: str, *, runner=discover, recover_runner=r
         recovering = request.url.path == RECOVERIES
         try:
             if recovering:
-                job_request = parse_recovery(raw)
+                job_request = parse_recovery_request(raw)  # kind defaults to recovery; size and one-line rules apply to the raw bytes
             else:
                 job_request = parse_request(raw)
                 match_request(config.fixture_url, config.live_sites, job_request.targetUrl, job_request.live)
-        except (ValueError, PolicyError):
+        except (ValueError, PolicyError, RecursionError):
             return JSONResponse({}, 422)
         if request.headers.get('idempotency-key') != f'{job_request.runId}:{job_request.schemaVersion}':
             return JSONResponse({}, 400)
