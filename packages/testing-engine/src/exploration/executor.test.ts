@@ -13,6 +13,8 @@ import {
   type NormalizedRequirement,
   type ObservedFact,
   type PlannedStep,
+  type RecoveryResult,
+  type RecoveryScoutInput,
   type StoredTestRunRequest,
   type TestPlan,
 } from "@platform/contracts";
@@ -39,6 +41,8 @@ import { CANDIDATES } from "../survey/interactive";
 import { SIGN_IN_STATE_SCRIPT } from "./sign-in-prompt";
 import { SITE_ERROR_SCRIPT } from "./site-error";
 import type { ReplanInput, Replanner } from "./replanner";
+import type { RecoveryScoutDeps } from "./executor";
+import { DiscoveryPortError } from "../discovery/port";
 import type { WayThere, WayThereRequest } from "./way-there";
 
 // ---------------------------------------------------------------------------------------------
@@ -3325,5 +3329,230 @@ describe("arrival refinement (KI-089, 2026-11-22)", () => {
     const original = planOf(...routes.map((route) => step("navigate", `Open ${route.startsWith("https:") ? route : `https://shop.test${route}`}`)));
     await runExploration(ctx, { plan: original, requirement: requirementWith([]), session: new FakeSession(), budget: ctx.budgetSignal(1), seenUrls: [TARGET] }, { store: memoryStore().store, recorder: fakeRecorder().recorder, replanner: { async replan(input) { asked.push(input); return { steps: null, reason: "model_failed" }; } } });
     expect(asked.map((i) => pagePath(i.url))).toEqual(["/a", "/b", "/c"]);
+  });
+});
+
+describe("recovery scout", () => {
+  const grills = "Click the 'Grills' link";
+  const found: RecoveryResult = {
+    schemaVersion: "recovery.v1", runId: "run_exec", status: "COMPLETED",
+    route: { outcome: "found", steps: [{ action: "click", control: "button 'Continue to payment'", path: "/checkout" }], reached: "Payment section", },
+  };
+  const lost = (url = TARGET, missing = "Grills") => {
+    const session = new FakeSession({ observe: (instruction) => (instruction.includes(missing) ? [] : [{ selector: "xpath=/html[1]/body[1]/a[1]", description: "x", method: "click", arguments: [] }]), extract: () => ({ cartCount: 1 }) });
+    Object.assign(session.page, {
+      evaluate: async () => [],
+      context: () => ({ storageState: async () => ({
+        cookies: [
+          { name: "sid", value: "mine", domain: "shop.test", path: "/", expires: -1, httpOnly: true, secure: true, sameSite: "Lax" },
+          { name: "other", value: "theirs", domain: "ads.example", path: "/", expires: -1, httpOnly: true, secure: true, sameSite: "Lax" },
+        ],
+        origins: [],
+      }) }),
+    });
+    session.url = url;
+    return session;
+  };
+  const plan = () => planOf(step("navigate", "Open"), step("click", grills), step("capture_checkpoint", "Capture", { checkpoint: "after_add", criterionIds: ["AC-1"] }));
+  const after = (id: number): PlannedStep[] => [
+    { id: `PS-${id}`, kind: "navigate", description: "Open https://shop.test/grills", criterionIds: [], destructive: false },
+    { id: `PS-${id + 1}`, kind: "capture_checkpoint", description: "Capture", checkpoint: "after_add", criterionIds: ["AC-1"], destructive: false },
+  ];
+  /** Null for every automatic call; a guided call gets steps. */
+  const replanner = () => {
+    const asked: ReplanInput[] = [];
+    const r: Replanner = {
+      async replan(input) {
+        asked.push(input);
+        return input.guidance ? { steps: after(input.firstId) } : { steps: null, reason: "model_failed" };
+      },
+    };
+    return { r, asked };
+  };
+  const scoutDeps = (over: Partial<RecoveryScoutDeps> = {}, answer: (input: RecoveryScoutInput) => Promise<RecoveryResult> | RecoveryResult = () => found) => {
+    const inputs: RecoveryScoutInput[] = [];
+    const deps: RecoveryScoutDeps = {
+      port: { async scout(input) { inputs.push(input); return answer(input); } },
+      allowanceSeconds: 180, live: true, reachable: true,
+      enabled: async () => true, quotaOk: async () => true, model: async () => ({ provider: "anthropic", model: "claude-test", apiKey: "sk-test-12345678" }),
+      ...over,
+    };
+    return { deps, inputs };
+  };
+  const run = async (opts: { deps?: RecoveryScoutDeps | null; plan?: TestPlan; session?: FakeSession; ctxOptions?: CtxOptions; replanner?: Replanner; assistance?: { ask: () => Promise<{ kind: "stop" }> }; deadline?: number } = {}) => {
+    const c = fakeCtx(opts.ctxOptions);
+    if (opts.deadline !== undefined) c.ctx.deadlineAt = new Date(c.ctx.now().getTime() + opts.deadline);
+    const logged: object[] = [];
+    const outcome = await runExploration(c.ctx, { plan: opts.plan ?? plan(), requirement: requirementWith([cartFact]), session: opts.session ?? lost(), budget: ctx0(c), }, {
+      resetSession: async () => {},
+      store: memoryStore().store, recorder: fakeRecorder().recorder, replanner: opts.replanner ?? replanner().r, judge: null, stepReviewer: null,
+      logger: { warn: (obj) => void logged.push(obj) },
+      ...(opts.deps !== undefined ? { recoveryScout: opts.deps } : {}),
+      ...(opts.assistance ? { assistance: opts.assistance as never } : {}),
+    });
+    return { ...c, outcome, logged };
+  };
+  const ctx0 = (c: { ctx: StageContext }) => c.ctx.budgetSignal(1);
+  const types = (events: EventDraft[], prefix: string[]) => events.filter((e) => prefix.some((p) => e.type.startsWith(p))).map((e) => e.type);
+
+  it("a failed step with no replan asks the scout before the user", async () => {
+    const { r, asked } = replanner();
+    const { deps } = scoutDeps();
+    let asks = 0;
+    const { events, outcome } = await run({ deps, replanner: r, assistance: { async ask() { asks++; return { kind: "stop" }; } } });
+    expect(types(events, ["recovery.", "plan.revised"])).toEqual(["recovery.started", "recovery.completed", "plan.revised"]);
+    expect(asks).toBe(0);
+    expect(asked[1]!.guidance).toContain("Continue to payment");
+    expect(outcome.facts.map((f) => f.key)).toContain("cartCount");
+  });
+
+  it("a scout-guided replan does not use up MAX_REPLANS", async () => {
+    const { deps } = scoutDeps();
+    // The guided plan fails again; with MAX_REPLANS unspent, the automatic replan still runs before the scout is out.
+    const asked: ReplanInput[] = [];
+    const r: Replanner = { async replan(input) { asked.push(input); return input.guidance || asked.length === 3 ? { steps: [{ id: `PS-${input.firstId}`, kind: "click", description: grills, criterionIds: [], destructive: false }, { id: `PS-${input.firstId + 1}`, kind: "capture_checkpoint", description: "Capture", checkpoint: "after_add", criterionIds: ["AC-1"], destructive: false }] } : { steps: null, reason: "model_failed" }; } };
+    await run({ deps, replanner: r });
+    // call 1 automatic (null), 2 guided (scout), 3 automatic after the guided plan failed again: it was not counted.
+    expect(asked.map((i) => Boolean(i.guidance))).toEqual([false, true, false, false]);
+  });
+
+  it("plan.revised says the steps came from Browser Use", async () => {
+    const { events } = await run({ deps: scoutDeps().deps });
+    expect(events.find((e) => e.type === "plan.revised")?.message).toBe("Step PS-2 failed: Browser Use found a way past it; the rest of the scenario was planned again (2 steps)");
+  });
+
+  it("a tenant with recovery off gets no scout and no recovery event", async () => {
+    const { deps, inputs } = scoutDeps({ enabled: async () => false });
+    const { events } = await run({ deps });
+    expect(inputs).toHaveLength(0);
+    expect(types(events, ["recovery."])).toEqual([]);
+  });
+
+  it("not_found falls through to askForHelp", async () => {
+    const { deps } = scoutDeps({}, () => ({ schemaVersion: "recovery.v1", runId: "run_exec", status: "COMPLETED", route: { outcome: "not_found", steps: [], reason: "no_route" } }));
+    const { events } = await run({ deps, assistance: { async ask() { return { kind: "stop" }; } } });
+    expect(types(events, ["recovery.", "assistance.requested"])).toEqual(["recovery.started", "recovery.completed", "assistance.requested"]);
+    expect(events.find((e) => e.type === "recovery.completed")?.payload).toMatchObject({ outcome: "not_found", stepCount: 0, reason: "no_route" });
+  });
+
+  it("a port error falls through", async () => {
+    const { deps } = scoutDeps({}, () => { throw new DiscoveryPortError("busy", "busy"); });
+    const { events } = await run({ deps, assistance: { async ask() { return { kind: "stop" }; } } });
+    expect(types(events, ["recovery.", "assistance.requested"])).toEqual(["recovery.started", "recovery.failed", "assistance.requested"]);
+    expect(events.find((e) => e.type === "recovery.failed")?.payload).toMatchObject({ reason: "broker_busy" });
+  });
+
+  it("a result that is not COMPLETED is a failure with its reason", async () => {
+    const { deps } = scoutDeps({}, () => ({ schemaVersion: "recovery.v1", runId: "run_exec", status: "PARTIAL", reason: "timeout" }));
+    const { events } = await run({ deps, assistance: { async ask() { return { kind: "stop" }; } } });
+    expect(types(events, ["recovery.", "assistance.requested"])).toEqual(["recovery.started", "recovery.failed", "assistance.requested"]);
+    expect(events.find((e) => e.type === "recovery.failed")?.payload).toMatchObject({ reason: "timeout" });
+  });
+
+  it("one scout per scenario, two per run", async () => {
+    let n = 0;
+    const scenario = (id: string) => ({ id, title: `scenario ${id}`, criterionIds: [`AC-${id.slice(3)}`], steps: [
+      { id: `PS-${++n}`, kind: "navigate" as const, description: "Open", criterionIds: [], destructive: false },
+      { id: `PS-${++n}`, kind: "click" as const, description: grills, criterionIds: [], destructive: false },
+      { id: `PS-${++n}`, kind: "capture_checkpoint" as const, description: "Capture", checkpoint: "after_add", criterionIds: [`AC-${id.slice(3)}`], destructive: false },
+    ] });
+    const three: TestPlan = { runId: "run_exec", requirementRevision: 1, scenarios: [scenario("SC-1"), scenario("SC-2"), scenario("SC-3")], blockedCriteria: [], stopConditions: [] };
+    const { deps, inputs } = scoutDeps();
+    const { events } = await run({ deps, plan: three });
+    expect(inputs).toHaveLength(2);
+    expect(events.filter((e) => e.type === "recovery.skipped").map((e) => [(e.payload as { scenarioId: string }).scenarioId, (e.payload as { reason: string }).reason])).toEqual([["SC-3", "run_limit"]]);
+  });
+
+  it("no scout when too little time is left", async () => {
+    const { deps, inputs } = scoutDeps();
+    const { events } = await run({ deps, deadline: 200_000 });
+    expect(inputs).toHaveLength(0);
+    expect(events.find((e) => e.type === "recovery.skipped")?.payload).toMatchObject({ reason: "no_budget" });
+  });
+
+  it("a skipped scout does not consume quota; a quota refusal is skipped", async () => {
+    let asked = 0;
+    const { deps } = scoutDeps({ quotaOk: async () => { asked++; return false; } });
+    const refused = await run({ deps });
+    expect(refused.events.find((e) => e.type === "recovery.skipped")?.payload).toMatchObject({ reason: "quota" });
+    asked = 0;
+    await run({ deps, deadline: 200_000 });
+    expect(asked).toBe(0);
+  });
+
+  it("no scout for a step whose value is a secret", async () => {
+    const secretPlan = planOf(step("navigate", "Open"), step("click", grills, { inputRef: { source: "secret", key: "password" } }), step("capture_checkpoint", "Capture", { checkpoint: "after_add", criterionIds: ["AC-1"] }));
+    const { deps, inputs } = scoutDeps();
+    const { events } = await run({ deps, plan: secretPlan, session: lost(), ctxOptions: { secrets: { password: SECRET } } });
+    expect(inputs).toHaveLength(0);
+    expect(events.find((e) => e.type === "recovery.skipped")?.payload).toMatchObject({ reason: "secret_step" });
+  });
+
+  it("no scout when the stuck page is on another host", async () => {
+    const session = lost();
+    // The page lands on another host (a redirect) and the step is stuck there.
+    session.navigate = async (url: string) => { session.url = "https://elsewhere.example/page"; return { url }; };
+    const { deps, inputs } = scoutDeps();
+    const { events } = await run({ deps, session });
+    expect(inputs).toHaveLength(0);
+    expect(events.find((e) => e.type === "recovery.skipped")?.payload).toMatchObject({ reason: "unsupported_target" });
+  });
+
+  it("recoveryScout null leaves the chain unchanged", async () => {
+    const withNull = await run({ deps: null, assistance: { async ask() { return { kind: "stop" }; } } });
+    const without = await run({ assistance: { async ask() { return { kind: "stop" }; } } });
+    expect(withNull.events.map((e) => e.type)).toEqual(without.events.map((e) => e.type));
+    expect(types(withNull.events, ["recovery."])).toEqual([]);
+  });
+
+  it("recovery events never carry the stuck URL", async () => {
+    const session = lost(`${TARGET}/checkout?token=abc123`);
+    const { deps } = scoutDeps({}, () => { throw new DiscoveryPortError("unavailable", "down abc123"); });
+    const { events, logged } = await run({ deps, session });
+    expect(events.filter((e) => e.type.startsWith("recovery.")).length).toBeGreaterThan(0);
+    expect(JSON.stringify(events.filter((e) => e.type.startsWith("recovery.")))).not.toContain("abc123");
+    expect(JSON.stringify(logged)).not.toContain("abc123");
+  });
+
+  it("a found route whose replan is rejected falls through to askForHelp", async () => {
+    const { deps } = scoutDeps();
+    const r: Replanner = { async replan() { return { steps: null, reason: "model_failed" }; } };
+    const { events } = await run({ deps, replanner: r, assistance: { async ask() { return { kind: "stop" }; } } });
+    expect(types(events, ["recovery.", "assistance.requested"])).toEqual(["recovery.started", "recovery.completed", "assistance.requested"]);
+    expect(events.map((e) => e.type)).toContain("assistance.requested");
+    expect(events.map((e) => e.type)).not.toContain("plan.revised");
+  });
+
+  it("cancellation during a scout propagates", async () => {
+    const c = fakeCtx();
+    const { deps } = scoutDeps({}, () => { c.run.abort(new CancelledError()); throw new Error("aborted"); });
+    let asked = false;
+    await expect(runExploration(c.ctx, { plan: plan(), requirement: requirementWith([cartFact]), session: lost(), budget: c.ctx.budgetSignal(1) }, {
+      store: memoryStore().store, recorder: fakeRecorder().recorder, replanner: replanner().r, judge: null, stepReviewer: null, recoveryScout: deps,
+      assistance: { async ask() { asked = true; return { kind: "stop" }; } },
+    })).rejects.toBeInstanceOf(CancelledError);
+    expect(asked).toBe(false);
+    expect(c.events.map((e) => e.type)).not.toContain("assistance.requested");
+  });
+
+  it("the scout input carries only target-host cookies and filtered values", async () => {
+    const typedPlan = planOf(
+      step("navigate", "Open"),
+      step("fill", "Type the email", { inputRef: { source: "testData", key: "email" } }),
+      step("fill", "Type the password", { inputRef: { source: "secret", key: "password" } }),
+      step("click", grills),
+      step("capture_checkpoint", "Capture", { checkpoint: "after_add", criterionIds: ["AC-1"] }),
+    );
+    const inputs = scoutDeps();
+    await run({
+      deps: inputs.deps, plan: typedPlan, session: lost(),
+      ctxOptions: { testData: { email: "me@shop.test" }, secrets: { password: SECRET } },
+    });
+    expect(inputs.inputs).toHaveLength(1);
+    const input = inputs.inputs[0]!;
+    expect(input.session.cookies.map((c) => c.name)).toEqual(["sid"]);
+    expect(input.values).toEqual([expect.objectContaining({ key: "email", value: "me@shop.test" })]);
+    expect(JSON.stringify(input)).not.toContain(SECRET);
+    expect(input.startUrl).toBe(TARGET);
   });
 });

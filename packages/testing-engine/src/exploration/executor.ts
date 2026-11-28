@@ -27,8 +27,13 @@ import {
   type ReplanReason,
   type TestPlan,
   type TestScenario,
+  type DiscoveryModel,
+  type DiscoveryOutcomeReason,
   type DiscoveryRoute,
+  type RecoveryScoutInput,
 } from "@platform/contracts";
+import { DiscoveryPortError } from "../discovery/port";
+import { filterSession, renderRoute, scoutSkipReason, scoutValues, usableRoute, type RecoveryScoutPort } from "./recovery-scout";
 import { assertActionAllowed, type ActionPolicy } from "@platform/security";
 import {
   ExplorerSessionClosedError,
@@ -289,7 +294,23 @@ export interface ExplorationInput {
   discoveryRoutes?: readonly DiscoveryRoute[];
 }
 
+/**
+ * The Browser Use recovery scout, asked after the replanner and before the user when a step is stuck. `enabled` is the
+ * tenant flag (false: no scout, no event); the other async checks happen inside `scout()`.
+ */
+export interface RecoveryScoutDeps {
+  port: RecoveryScoutPort;
+  allowanceSeconds: number;
+  live: boolean;
+  reachable: boolean;
+  enabled(): Promise<boolean>;
+  quotaOk(): Promise<boolean>;
+  model(): Promise<DiscoveryModel | null>;
+}
+
 export interface ExplorationDeps {
+  /** Absent or null: a stuck step goes from the replanner straight to the user, as before. */
+  recoveryScout?: RecoveryScoutDeps | null;
   logger?: { warn?(obj: object, msg?: string): void };
   store: ExplorationStore;
   assistance?: AssistancePort | null;
@@ -705,6 +726,9 @@ class ExplorationRun {
   /** Planned steps started, of every scenario: what `max` limits. */
   private plannedCount = 0;
   private assistanceCount = 0;
+  /** Scenarios that had their scout, and the scouts started this run (the scout's own limits). */
+  private readonly scouted = new Set<string>();
+  private runScouts = 0;
   private readonly visibleFacts: Set<string>;
   private readonly inputs: InputGenerator;
   /**
@@ -904,7 +928,8 @@ class ExplorationRun {
       } catch (err) {
         if (!(err instanceof Stop) || err.reason !== "COMPLETED") throw err;
         const automatic = replans < MAX_REPLANS ? await this.replan(scenario, planned, i) : null;
-        const steps = automatic ?? await this.askForHelp(scenario, planned, i);
+        const scoutedSteps = automatic ?? await this.scout(scenario, planned, i);
+        const steps = scoutedSteps ?? await this.askForHelp(scenario, planned, i);
         if (!steps) throw err;
         revise(steps, automatic === null);
         continue;
@@ -994,6 +1019,127 @@ class ExplorationRun {
   }
 
   /**
+   * After the replanner gave up and before the user is asked: a Browser Use scout looks for a way past the stuck step on
+   * the live page (Task 6). Null when there is no scout, it may not run, found nothing, or its route could not be planned.
+   * The scout counts against the run deadline and the exploration budget. `startUrl`, `session` and `values` are never
+   * published or logged; events and logs carry counts and reasons only.
+   */
+  private async scout(scenario: TestScenario, planned: PlannedStep[], at: number): Promise<PlannedStep[] | null> {
+    const deps = this.deps.recoveryScout;
+    if (!deps) return null;
+    const failed = planned[at]!;
+    if (!(await deps.enabled())) return null;
+    if (this.mayHaveRun(failed) || this.pageClosed() || this.plannedCount >= this.max) return null;
+    const event = { scenarioId: scenario.id, stepId: failed.id };
+    const allowanceMs = deps.allowanceSeconds * 1000;
+    const hostOf = (url: string): string => { try { return new URL(url).hostname; } catch { return ""; } };
+    const state = {
+      scouted: this.scouted, runScouts: this.runScouts, scenarioId: scenario.id, failed, allowanceMs,
+      msLeft: this.ctx.deadlineAt ? this.ctx.deadlineAt.getTime() - this.ctx.now().getTime() : Number.POSITIVE_INFINITY,
+      reachable: deps.reachable, currentHost: hostOf(this.url()), targetHost: hostOf(this.ctx.request.targetUrl),
+    };
+    let skip = scoutSkipReason({ ...state, quotaOk: true });
+    if (skip === null && !(await deps.quotaOk())) skip = "quota";
+    if (skip !== null) {
+      await this.ctx.publish({ type: "recovery.skipped", message: `No Browser Use scout for step ${failed.id} (${skip})`, payload: { ...event, reason: skip } });
+      return null;
+    }
+    const model = await deps.model();
+    if (!model) return null;
+
+    const limit = (text: string, max: number): string => {
+      const redacted = this.redactString(text);
+      return redacted.length <= max ? redacted : `${redacted.slice(0, max - 1).trimEnd()}\u2026`;
+    };
+    let storage;
+    try {
+      storage = await this.page.context().storageState();
+    } catch (err) {
+      if (this.ctx.signal.aborted) throw this.ctx.signal.reason;
+      this.rethrowIfFatal(err);
+      return null;
+    }
+    const filtered = filterSession(storage, state.targetHost);
+    const values = scoutValues(this.scoutFills(planned.slice(0, at)), this.ctx.secrets.names);
+    const reason = this.steps.findLast((s) => s.plannedStepId === failed.id && s.error)?.error ?? "The step could not be completed";
+    const goal = limit(`${scenario.title}. ${this.input.requirement.originalText}`, 1000).replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
+    const input: RecoveryScoutInput = {
+      schemaVersion: "recovery.v1",
+      runId: this.ctx.runId,
+      startUrl: this.url(),
+      ...(deps.live ? { live: true as const } : {}),
+      session: filtered.session,
+      goal,
+      done: planned.slice(0, at).slice(-30).map((s) => limit(s.description, 300)),
+      failed: { description: limit(failed.description, 300), error: limit(reason, 500) },
+      remaining: planned.slice(at + 1, at + 16).map((s) => ({ description: limit(s.description, 300), destructive: isDestructiveStep(s) })),
+      values,
+      model,
+      timeoutSeconds: deps.allowanceSeconds,
+    };
+
+    this.scouted.add(scenario.id);
+    this.runScouts++;
+    await this.ctx.publish({ type: "recovery.started", message: `Asking Browser Use for a way past step ${failed.id}`, payload: { ...event, engine: "browser_use" } });
+    // Chromium has no sandbox idle timer, but an attached remote session does: a cheap read keeps it active (as askForHelp).
+    const keepAlive = setInterval(() => { void this.page.evaluate(() => document.readyState).catch(() => {}); }, 15_000);
+    let result;
+    try {
+      const signal = AbortSignal.any([this.ctx.signal, this.input.budget, AbortSignal.timeout(allowanceMs)]);
+      result = await deps.port.scout(input, { signal });
+    } catch (err) {
+      if (this.ctx.signal.aborted) throw this.ctx.signal.reason;
+      if (err instanceof CancelledError) throw err;
+      const failure: DiscoveryOutcomeReason = err instanceof DiscoveryPortError
+        ? (err.failure === "busy" ? "broker_busy" : err.failure === "invalid_result" ? "no_result" : "agent_error")
+        : "agent_error";
+      await this.ctx.publish({ type: "recovery.failed", message: `Browser Use could not look for a way past step ${failed.id} (${failure})`, payload: { ...event, reason: failure } });
+      this.deps.logger?.warn?.({ runId: this.ctx.runId, ...event, reason: failure }, "recovery scout failed");
+      return null;
+    } finally {
+      clearInterval(keepAlive);
+    }
+    if (this.ctx.signal.aborted) throw this.ctx.signal.reason;
+
+    const route = result.route;
+    if (result.status !== "COMPLETED" || !route) {
+      const failure: DiscoveryOutcomeReason = result.reason ?? "no_result";
+      await this.ctx.publish({ type: "recovery.failed", message: `Browser Use did not finish looking for a way past step ${failed.id} (${failure})`, payload: { ...event, reason: failure } });
+      return null;
+    }
+    await this.ctx.publish({
+      type: "recovery.completed",
+      message: route.outcome === "found" ? `Browser Use found a way past step ${failed.id} (${route.steps.length} steps)` : `Browser Use found no way past step ${failed.id}`,
+      payload: {
+        ...event, outcome: route.outcome, stepCount: route.steps.length,
+        ...(route.reason ? { reason: route.reason } : {}),
+        ...(result.statistics ? { statistics: result.statistics } : {}),
+        ...(filtered.truncated ? { sessionTruncated: true as const } : {}),
+      },
+    });
+    const usable = usableRoute(result);
+    if (!usable) return null;
+    return this.replan(scenario, planned, at, false, { guidance: this.redactString(renderRoute(usable, values)), guidanceFrom: "browser_use" });
+  }
+
+  /** The non-secret fills this scenario's golden path made, with the values they typed (secrets carry no value). */
+  private scoutFills(done: PlannedStep[]): Parameters<typeof scoutValues>[0] {
+    const ids = new Set(done.map((s) => s.id));
+    const fills: Parameters<typeof scoutValues>[0] = [];
+    for (const step of this.steps) {
+      const ref = step.inputRef;
+      if (step.kind !== "fill" || step.outcome !== "SUCCESS" || !step.onGoldenPath || !ref || !step.plannedStepId || !ids.has(step.plannedStepId)) continue;
+      const field = step.instruction.replace(/^By name: /, "").slice(0, 160);
+      if (ref.source === "secret") { fills.push({ source: "secret", key: ref.key, field, value: "" }); continue; }
+      const data = this.ctx.request.testData;
+      const value = ref.source === "literal" ? ref.key
+        : Object.hasOwn(data, ref.key) ? String(data[ref.key] ?? "") : this.generated.get(ref.key);
+      if (value !== undefined) fills.push({ source: ref.source, key: ref.key, field, value });
+    }
+    return fills;
+  }
+
+  /**
    * Ask only after ordinary recovery failed (2026-11-21). Keep the page open; fresh screenshots use the same artifact
    * path as step evidence. Both clocks pause, but cancellation remains live. No port preserves scripted behavior.
    */
@@ -1068,8 +1214,8 @@ class ExplorationRun {
     planned: PlannedStep[],
     at: number,
     signIn = false,
-    { observation, page, guidance, arrived, onRejected }: {
-      observation?: string; page?: PageContext; guidance?: string; arrived?: boolean; onRejected?: (reason: ReplanReason) => void;
+    { observation, page, guidance, guidanceFrom, arrived, onRejected }: {
+      observation?: string; page?: PageContext; guidance?: string; guidanceFrom?: "browser_use"; arrived?: boolean; onRejected?: (reason: ReplanReason) => void;
     } = {},
   ): Promise<PlannedStep[] | null> {
     const failed = planned[at]!;
@@ -1152,7 +1298,7 @@ class ExplorationRun {
     if (arrived && ahead.some((p) => !steps.some((s) => isDestructiveStep(s) && sameAction(p.description, s.description)))) return rejected("destructive_not_planned", "The refinement omitted a destructive action still ahead");
     await this.ctx.publish({
       type: "plan.revised",
-      message: arrived ? `After step ${planned[at - 1]!.id}: the remaining steps were planned from the page as it is (${steps.length} steps)` : `Step ${failed.id} ${guidance ? "received the user’s instruction" : signIn ? "opened a sign-in prompt" : observation ? "went off track" : "failed"}: the rest of the scenario was planned again (${steps.length} steps)`,
+      message: arrived ? `After step ${planned[at - 1]!.id}: the remaining steps were planned from the page as it is (${steps.length} steps)` : `Step ${failed.id} ${guidance && guidanceFrom === "browser_use" ? "failed: Browser Use found a way past it;" : `${guidance ? "received the user’s instruction" : signIn ? "opened a sign-in prompt" : observation ? "went off track" : "failed"}:`} the rest of the scenario was planned again (${steps.length} steps)`,
       payload: { scenarioId: scenario.id, afterStepId: arrived ? planned[at - 1]!.id : failed.id, stepCount: steps.length },
     });
     return steps;
