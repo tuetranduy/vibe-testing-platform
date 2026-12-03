@@ -3777,6 +3777,43 @@ describe("recovery scout", () => {
       expect(types(c.events, ["assistance.requested"])).toEqual(["assistance.requested"]);
     });
 
+    it("a select's and a textarea's value reach the scout; an unreadable field and a PASSWORD one do not (R13)", async () => {
+      const facts: Record<string, Partial<FieldFacts>> = {
+        "Pick the country": { tag: "select", type: null },
+        "Type the notes": { tag: "textarea", type: null },
+        "Type the pin": { tag: "input", type: "PASSWORD" },
+      };
+      const { recorder } = fakeRecorder();
+      recorder.describeField = async () => ({ ...FIELD, ...facts[currentStep()] });
+      let current = "";
+      const currentStep = () => current;
+      const session = new FakeSession({
+        observe: (instruction) => {
+          current = Object.keys(facts).find((d) => instruction.includes(d)) ?? current;
+          return instruction.includes("Click the") ? [] : [{ selector: "xpath=/html[1]/body[1]/f[1]", description: "field", method: "fill", arguments: [] }];
+        },
+        extract: () => ({ cartCount: 1 }),
+      });
+      Object.assign(session.page, lost().page);
+      const { deps, inputs } = scoutDeps();
+      const form = stepsWith(
+        step("select", "Pick the country", { inputRef: { source: "testData", key: "country" } }),
+        step("fill", "Type the notes", { inputRef: { source: "testData", key: "notes" } }),
+        step("fill", "Type the pin", { inputRef: { source: "testData", key: "pin" } }),
+      );
+      await run({ deps, plan: form, session, recorder, ctxOptions: { testData: { country: "de", notes: "ring twice", pin: "4821" } } });
+      expect(inputs).toHaveLength(1);
+      expect(inputs[0]!.values.map((v) => v.key)).toEqual(["country", "notes"]);
+      expect(JSON.stringify(inputs[0])).not.toContain("4821");
+    });
+
+    it("an engine error from the scout port is a failed scout, not the end of exploration (R15)", async () => {
+      const { deps } = scoutDeps({}, () => { throw new StorageError("the broker's store failed"); });
+      const { events } = await run({ deps, assistance: stop });
+      expect(events.find((e) => e.type === "recovery.failed")?.payload).toMatchObject({ reason: "broker_unavailable" });
+      expect(types(events, ["assistance.requested"])).toEqual(["assistance.requested"]);
+    });
+
     it("a box the executor ticked is not a value (R17)", async () => {
       const box = "xpath=/html[1]/body[1]/r[1]";
       const { recorder } = readable();

@@ -474,6 +474,11 @@ interface StepDraft {
   discoveryRoute?: boolean;
 }
 
+/** A field's kind for the scout, lowercased: its `type`, else its tag (a select or a textarea); null when it could not be read. */
+function kindOfField(facts: FieldFacts | null): string | null {
+  return facts ? (facts.type ?? facts.tag).toLowerCase() : null;
+}
+
 /** What the generator is told about a field the recorder cannot describe. */
 const NO_FIELD_FACTS: FieldFacts = { tag: "input", type: null, name: null, label: null, placeholder: null, autocomplete: null, maxLength: null, min: null, max: null, pattern: null, options: [] };
 
@@ -1172,8 +1177,8 @@ class ExplorationRun {
           : "broker_unavailable";
       await this.ctx.publish({ type: "recovery.failed", message: `Browser Use could not look for a way past step ${failed.id} (${failure})`, payload: { ...event, reason: failure } });
       this.deps.logger?.warn?.({ runId: this.ctx.runId, ...event, reason: failure }, "recovery scout failed");
-      // The exploration budget ending during the scout stops the run, as it does during a replan.
-      this.rethrowIfFatal(err);
+      // The exploration budget ending during the scout stops the run, as it does during a replan; an engine error does not.
+      this.rethrowCancelOrBudget(err);
       return null;
     } finally {
       clearInterval(keepAlive);
@@ -1915,7 +1920,8 @@ class ExplorationRun {
     };
     let chose: "select" | "choose" | void = undefined;
     // The scout needs the field's type before anything is typed (a field re-rendered afterwards cannot be read again).
-    const fieldType = this.deps.recoveryScout ? ((await describe())?.type ?? null) : null;
+    // `null`: the read failed. A field read as not an `<input>` has no type of its own: its tag stands in (select, textarea).
+    const fieldType = this.deps.recoveryScout ? kindOfField(await describe()) : null;
     try {
       if (radio && this.recorder.check) {
         const option = normalizeName(value);
@@ -1962,7 +1968,8 @@ class ExplorationRun {
   }
 
   private async completeField(step: PlannedStep, field: RequiredField): Promise<void> {
-    const facts = (await this.recorder.describeField?.(this.page, field.selector).catch(() => null)) ?? NO_FIELD_FACTS;
+    const read = (await this.recorder.describeField?.(this.page, field.selector).catch(() => null)) ?? null;
+    const facts = read ?? NO_FIELD_FACTS;
     const name = fieldName(facts);
     // A hidden checkbox input is checked, and replayed, through the label a visitor clicks (KI-094).
     const target = field.how === "check" ? ((await this.checkTarget(field.selector)) ?? field.selector) : field.selector;
@@ -2006,7 +2013,7 @@ class ExplorationRun {
       return;
     }
     const added = await this.record({ ...base, outcome: "SUCCESS", onGoldenPath: true });
-    this.fillTypes.set(added.id, facts.type);
+    this.fillTypes.set(added.id, kindOfField(read));
     if (field.how === "fill") {
       const element: ObservedElement = { selector: field.selector, description: name, method: "fill", arguments: [] };
       this.typed.push({
