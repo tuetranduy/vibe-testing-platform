@@ -195,6 +195,8 @@ function tone(e: TestEvent): Tone {
     case "suggestion.selected":
     case "discovery.completed":
       return "success";
+    case "recovery.completed":
+      return e.payload.outcome === "found" ? "success" : "warning";
     case "page.surveyed":
       return e.payload.status === "READ" ? "success" : "warning";
     case "step.recorded":
@@ -207,6 +209,8 @@ function tone(e: TestEvent): Tone {
       return e.payload.verdict === "PASSED" ? "success" : e.payload.verdict === "FAILED" ? "error" : "warning";
     case "plan.not_revised":
     case "discovery.failed":
+    case "recovery.failed":
+    case "recovery.skipped":
     case "artifact.omitted":
     case "egress.blocked":
     case "stage.skipped":
@@ -219,8 +223,28 @@ function tone(e: TestEvent): Tone {
   }
 }
 
+/** The event's line in the timeline: its template message, or the recovery scout's own wording. */
+function label(e: TestEvent): string {
+  switch (e.type) {
+    case "recovery.started":
+      return `Browser Use is looking for a way past step ${e.payload.stepId}`;
+    case "recovery.completed":
+      return e.payload.outcome === "found"
+        ? `Browser Use found a way past step ${e.payload.stepId} (${e.payload.stepCount} steps)`
+        : `Browser Use found no way past step ${e.payload.stepId}`;
+    case "recovery.failed":
+      return `Browser Use could not help with step ${e.payload.stepId}`;
+    case "recovery.skipped":
+      return `Browser Use was not asked about step ${e.payload.stepId}`;
+    default:
+      return e.message;
+  }
+}
+
 function reference(e: TestEvent): string | null {
   switch (e.type) {
+    case "recovery.skipped":
+      return e.payload.reason.replaceAll("_", " ");
     case "plan.not_revised":
       return e.payload.afterStepId;
     case "criterion.evaluated":
@@ -254,7 +278,7 @@ export function progressReducer(state: ProgressState, e: TestEvent): ProgressSta
     latestStage: state.latestStage === null || lifecycleRank(e.stage) > lifecycleRank(state.latestStage) ? e.stage : state.latestStage,
     timeline: [
       ...state.timeline,
-      { sequence: e.sequence, timestamp: e.timestamp, type: e.type, message: e.message, tone: tone(e), reference: reference(e) },
+      { sequence: e.sequence, timestamp: e.timestamp, type: e.type, message: label(e), tone: tone(e), reference: reference(e) },
     ],
   };
 

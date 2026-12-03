@@ -21,6 +21,50 @@ The worker pauses all stage timers and its deadline timer while awaiting the use
 in the persisted deadline before asking (for the independent reaper), then reclaims unused time and resumes with
 the exact remaining budget. Heartbeats continue, so worker crashes still end as `WORKER_LOST`.
 
+## Browser Use recovery scout (2026-11-26)
+
+When an exploration step is stuck and replanning has no usable answer, a Browser Use agent looks for a way past it in
+its own sandbox container. Its route guides the replanner; the run's own browser performs every step. **Off by default.**
+
+### Before any tenant gets it
+
+Two things must come first. Neither has been done yet:
+
+1. **A security review.** It must look at:
+   - The signed-in session (cookies and localStorage for the target host, HttpOnly session tokens included) is copied
+     into the scout's sandbox. The agent could print those values to the hosted model.
+   - A site that stores a plain password in browser storage would expose it the same way.
+   - A password is withheld as a whole word, so a short one inside a longer value can still cross.
+2. **A hosted-model benchmark.** It costs money and needs approval:
+
+   ```bash
+   BROWSER_USE_BENCHMARK_ENV_FILE=/path/to/discovery.env BROWSER_USE_BENCHMARK_MAX_COST_USD=1 pnpm tsx scripts/recovery-benchmark.ts
+   ```
+
+   Targets: at least half of the rescuable cases rescued, no wrong verdicts, no destructive requests. The scripted run
+   (`--scripted`, no key, no cost) only proves the path, and it already misses the second target (see the limits below).
+
+### Turning it on
+
+1. Set `BROWSER_USE_RECOVERY=on` on the worker **and** the API.
+2. Give the worker a transport: `BROWSER_USE_DISCOVERY_LAUNCHER`, or `BROWSER_USE_DISCOVERY_SERVICE_URL` with its token.
+   With `BROWSER_USE_RECOVERY=on` and no transport, the worker refuses to start.
+3. Public HTTPS sites also need `BROWSER_USE_DISCOVERY_VERIFIED_SITES=on` and `BROWSER_USE_DISCOVERY_LIVE_INTERACTION=on`
+   on the worker. Otherwise only `BROWSER_USE_DISCOVERY_FIXTURE_URL`'s site is scouted.
+4. Turn the tenant's flag on, as an administrator: `PUT /v1/settings/discovery` with `{ "recovery": { "enabled": true } }`.
+   The API answers 422 `RECOVERY_UNAVAILABLE` while its own `BROWSER_USE_RECOVERY` is off. `false` turns the tenant off again.
+
+`scripts/deploy/deploy-worker.sh` deliberately does not pass these variables yet, so a deployed worker keeps the scout off.
+`BROWSER_USE_RECOVERY_SECONDS` (10–360, default 180) limits one scout; the hourly quota and the job slots are discovery's.
+
+### Known limits
+
+- At most two scouts per run, and one per scenario.
+- No scout on a page the job service refuses (for example `?f[a]=1`, or an encoded path) or in a hash-routed app.
+- **The scout acts on the site with the run's session, so what it changes on the server stays changed.** In the benchmark an
+  item it put in the cart was counted with the run's own, and a correct site was reported as **FAILED**.
+- A site that gives out a new session token on the scout's request signs the run's own browser out; the step then stays stuck.
+
 ## Topology
 
 | Service | Talks to | Ports |
@@ -291,7 +335,7 @@ or `/runs/<id>/logs`). Members never see it; its API answers them 403. Sources:
 |---|---|
 | `worker`, `api` | the processes' own run lines; the API adds one `request` line per action on a run (any non-GET) or failed request (status 400+) to a run's routes (method, route, status, duration; no bodies or headers); successful reads and the logs routes themselves are not logged |
 | `infra` | run events about infrastructure (`egress.blocked`, `artifact.*`), everything the reaper does to a run, queue job failures, heartbeat/cleanup/sandbox failures, and the per-run cap notice |
-| `browser_use` | `discovery.*` events and, with the local launcher, its JSON diagnostics lines (never page text or model output) |
+| `browser_use` | `discovery.*` events and, with the local launcher, its JSON diagnostics lines (never page text or model output); the recovery scout's `recovery.*` events are under `worker` |
 | `runner` | the Playwright CLI's stderr tail (last 200 lines) of a rerun |
 | `target_site` | the tested site's console errors and warnings, uncaught page errors, failed requests and 4xx/5xx responses in the sandboxed browser (no bodies; a missing favicon and Chromium's own "Failed to load resource" console lines are left out) |
 | `web_app` | our web app's frontend errors while a run's pages are open (at most 300 lines per person per run, and 60 requests per person per 15 minutes on the sign-in throttle's store) |

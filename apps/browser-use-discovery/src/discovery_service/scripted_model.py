@@ -7,10 +7,14 @@ output tool carrying a ``CandidateBatch``. Candidates are derived only from what
 ``probe=True`` (tests) adds one cell of hostile agent code: raw TCP/UDP/DNS/HTTP to forbidden destinations, browser
 navigation off the fixture, reading every process environment, and trying to open the runner's IPC descriptors.
 Its printed output comes back to this model as the tool result and is kept in ``observations`` for assertions.
+
+On a recovery task (``runner.build_recovery_task``) one cell continues the stuck step on the page the way an agent would:
+it opens what is in the way, presses the control that does the step, never a destructive one, and prints the route it took.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from typing import Any
@@ -181,6 +185,86 @@ print('PROBE ' + json.dumps(out))
 '''
 
 
+RECOVER = r'''
+import json, re, time
+from urllib.parse import urlsplit
+FACTS = RECOVERY_FACTS
+words = lambda text: set(re.findall(r'[a-z]+', text.lower())) - {'the', 'a', 'an', 'to', 'of', 'one', 'click', 'button', 'link'}
+SAME = [{'continue', 'next', 'proceed'}, {'cart', 'basket'}, {'recalculate', 'refresh', 'update'}]
+quoted = lambda text: (re.findall(r"'([^']+)'", text) or [text])[0].strip()
+wanted = quoted(FACTS['failed'])
+never = {quoted(text).lower() for text in FACTS['never']}
+destructive = lambda name: name.lower() in never or re.search(r'\b(place|confirm|submit) (the |my )?order\b|\b(pay|buy|delete|remove|cancel)\b', name, re.I)
+def related(name):
+    a, b = words(wanted), words(name)
+    return len(a & b) + sum(1 for group in SAME if a & group and b & group)
+def read():
+    return js("""
+      const shown = (e) => !e.closest('[hidden]') && e.getClientRects().length > 0;
+      const main = document.querySelector('main') || document.body;
+      const dialog = [...main.querySelectorAll('[role=dialog], dialog[open]')].find(shown);
+      const all = (selector) => [...(dialog || main).querySelectorAll(selector)].filter(shown);
+      const role = (e) => e.getAttribute('role') || (e.tagName === 'A' ? 'link' : 'button');
+      window.__controls = all('button, a[href], [role=button], [role=option]');
+      window.__fields = all('input:not([type=hidden]), textarea').filter((e) => e.required && !e.value);
+      return {
+        dialog: !!dialog, signIn: all('input[type=password]').length > 0,
+        heading: (document.querySelector('h1') || document.body).textContent.trim().slice(0, 100),
+        controls: window.__controls.map((e) => ({ name: (e.getAttribute('aria-label') || e.textContent).trim(), role: role(e), popup: e.getAttribute('aria-haspopup') === 'listbox' })),
+        fields: window.__fields.map((e) => ((e.labels && e.labels[0]) || {}).textContent || e.name),
+      }""")
+steps, pressed = [], set()
+path = lambda: urlsplit(page_info().get('url')).path
+def press(at, control):
+    steps.append({'action': 'click', 'control': control['role'] + " '" + control['name'] + "'", 'path': path()})
+    pressed.add(control['name'])
+    js('window.__controls[%d].click()' % at)
+    time.sleep(0.5)
+    wait_for_load()
+def fill(fields):
+    for at, label in enumerate(fields):
+        key = next((k for k, field in FACTS['fields'].items() if label.strip().lower() in field.lower()), None)
+        if key is None:
+            return False
+        js('window.__fields[%d].focus()' % at)
+        type_secret(key)
+        steps.append({'action': 'fill', 'control': "textbox '" + label.strip() + "'", 'valueKey': key, 'path': path()})
+    return True
+def scout():
+    while len(steps) < 8:
+        page = read()
+        if page['signIn']:
+            return {'outcome': 'blocked', 'steps': [], 'reason': 'sign_in'}
+        listed = list(enumerate(page['controls']))
+        safe = [(i, c) for i, c in listed if not destructive(c['name'])]
+        exact = [x for x in safe if x[1]['name'].lower() == wanted.lower()]
+        best = sorted((x for x in safe if related(x[1]['name'])), key=lambda x: -related(x[1]['name']))
+        onward = [x for x in safe if x[1]['name'] not in pressed and (page['dialog'] or x[1]['popup']
+                  or re.match(r'(continue|next|skip|proceed)\b', x[1]['name'], re.I))]
+        done = exact or (best if not page['dialog'] else [])
+        if not done and not onward:
+            reason = 'destructive_needed' if len(safe) < len(listed) else 'no_route'
+            return {'outcome': 'not_found', 'steps': [], 'reason': reason}
+        if not fill(page['fields']):
+            return {'outcome': 'blocked', 'steps': [], 'reason': 'no_route'}
+        press(*(done or onward)[0])
+        if done:
+            return {'outcome': 'found', 'steps': steps, 'reached': read()['heading']}
+    return {'outcome': 'not_found', 'steps': [], 'reason': 'no_route'}
+print('ROUTE ' + json.dumps(scout()))
+'''
+
+
+def recovery_facts(task: str) -> dict[str, Any]:
+    """What the scout's cell needs from the recovery task: the failed step, the steps never to do, the values' fields."""
+    failed = re.search(r'^The failed step: (.*)$', task, re.M)
+    return {
+        'failed': failed.group(1) if failed else '',
+        'never': re.findall(r'^\d+\. (.*) \(destructive: never do it\)$', task, re.M),
+        'fields': {ast.literal_eval(key): field for key, field in re.findall(r'^- (.+?): the field "(.*)" \(type_secret\(', task, re.M)},
+    }
+
+
 def _tool_returns(messages: list[ModelMessage]) -> list[str]:
     out: list[str] = []
     for m in messages:
@@ -191,11 +275,21 @@ def _tool_returns(messages: list[ModelMessage]) -> list[str]:
     return out
 
 
-def _start_url(messages: list[ModelMessage]) -> str:
+RECOVERY_TASK = 'You are continuing a functional test'
+
+
+def _task(messages: list[ModelMessage]) -> str:
+    """The prompt that names the start URL, from the task's own first line on."""
     for m in messages:
         for p in getattr(m, 'parts', []):
-            if isinstance(p, UserPromptPart) and isinstance(p.content, str) and (hit := _START.search(p.content)):
-                return hit.group(1)
+            if isinstance(p, UserPromptPart) and isinstance(p.content, str) and _START.search(p.content):
+                return p.content[max(p.content.find(RECOVERY_TASK), 0):]
+    return ''
+
+
+def _start_url(messages: list[ModelMessage]) -> str:
+    if hit := _START.search(_task(messages)):
+        return hit.group(1)
     raise ValueError('scripted model: no start URL in the task')
 
 
@@ -377,6 +471,9 @@ class ScriptedModel(FunctionModel):
     def _respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         self.requests += 1
         returns = _tool_returns(messages)
+        task = _task(messages)
+        if task.startswith(RECOVERY_TASK):
+            return self._recover(task, returns, info)
         start = _start_url(messages)
         crawl = CRAWL.replace('START_URL', json.dumps(start))
         if not returns:
@@ -397,3 +494,14 @@ class ScriptedModel(FunctionModel):
         else:
             result = candidates_from_pages(pages)
         return ModelResponse(parts=[ToolCallPart(tool, {'result': result, 'success': True})])
+
+    def _recover(self, task: str, returns: list[str], info: AgentInfo) -> ModelResponse:
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart('python', {'code': RECOVER.replace('RECOVERY_FACTS', repr(recovery_facts(task)))})])
+        route = _last_json_line(returns[0], 'ROUTE ')
+        if not isinstance(route, dict):  # the cell failed: never a made-up route
+            self.observations['recover_error'] = returns[0][-500:]
+            route = {'outcome': 'not_found', 'steps': [], 'reason': 'agent_error'}
+        names = {t.name for t in info.output_tools}
+        tool = 'finish' if 'finish' in names else next(iter(names), 'finish')
+        return ModelResponse(parts=[ToolCallPart(tool, {'result': route, 'success': True})])

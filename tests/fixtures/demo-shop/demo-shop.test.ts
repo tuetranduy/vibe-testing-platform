@@ -336,3 +336,85 @@ test.describe("wishlist (2026-11-19: a sign-in wall)", () => {
     await expect(page.getByRole("list", { name: "Wishlist items" })).toContainText("Pixel 11");
   });
 });
+
+test.describe("recovery benchmark (a stuck step and the way past it)", () => {
+  const PAGES: [slug: string, role: "button" | "heading", control: string][] = [
+    ["renamed-continue", "button", "Next: choose delivery"],
+    ["intermediate-section", "button", "Skip gift options"],
+    ["hiding-dialog", "button", "No thanks"],
+    ["custom-dropdown", "button", "Delivery speed"],
+    ["accordion-checkout", "button", "Continue"],
+    ["session-rotation", "button", "Save and proceed"],
+    ["sign-in-wall", "heading", "Sign in to see your invoice"],
+    ["place-order", "button", "Place order"],
+    ["second-cart-item", "button", "Add one to basket"],
+    ["wrong-total", "button", "Refresh total"],
+  ];
+
+  for (const [slug, role, control] of PAGES) {
+    test(`/benchmark/recovery/${slug} answers 200 and shows its control`, async ({ page }) => {
+      const response = await page.goto(`/benchmark/recovery/${slug}`);
+      expect(response?.status()).toBe(200);
+      await expect(page.getByRole(role, { name: control, exact: true })).toBeVisible();
+    });
+  }
+
+  const progress = (page: Page) => page.getByRole("status", { name: "Progress" });
+
+  test("an intermediate section, a dialog and a dropdown each reveal the control behind them", async ({ page }) => {
+    await page.goto("/benchmark/recovery/intermediate-section");
+    await expect(page.getByRole("button", { name: "Choose a delivery slot" })).toHaveCount(0);
+    await page.getByRole("button", { name: "Skip gift options" }).click();
+    await page.getByRole("button", { name: "Choose a delivery slot" }).click();
+    await expect(progress(page)).toHaveText("Delivery slot chosen");
+
+    await page.goto("/benchmark/recovery/hiding-dialog");
+    await expect(page.getByRole("button", { name: "Apply voucher" })).toHaveCount(0);
+    await page.getByRole("button", { name: "No thanks" }).click();
+    await page.getByRole("button", { name: "Apply voucher" }).click();
+    await expect(progress(page)).toHaveText("Voucher applied");
+
+    await page.goto("/benchmark/recovery/custom-dropdown");
+    await page.getByRole("button", { name: "Delivery speed" }).click();
+    await page.getByRole("option", { name: "Express" }).click();
+    await expect(progress(page)).toHaveText("Express delivery");
+  });
+
+  test("the accordion opens its delivery section only once the contact name is saved", async ({ page }) => {
+    await page.goto("/benchmark/recovery/accordion-checkout");
+    await expect(page.getByRole("button", { name: "Use the courier" })).toHaveCount(0);
+    await page.getByLabel("Contact name").fill("Robin Vale");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("button", { name: "Use the courier" }).click();
+    await expect(progress(page)).toHaveText("Courier delivery for Robin Vale");
+  });
+
+  test("the session rotates on a POST: a browser still holding the old session starts over", async ({ browser, baseURL }) => {
+    const live = await browser.newContext({ baseURL });
+    const page = await live.newPage();
+    await page.goto("/benchmark/recovery/session-rotation");
+    const copy = await browser.newContext({ baseURL, storageState: await live.storageState() });
+    const scout = await copy.newPage();
+    await scout.goto("/benchmark/recovery/session-rotation");
+    await scout.getByRole("button", { name: "Save and proceed" }).click();
+    await expect(progress(scout)).toHaveText("Delivery options");
+    await page.getByRole("button", { name: "Save and proceed" }).click();
+    await expect(page.getByRole("heading", { name: "Your session has ended" })).toBeVisible();
+    await expect(progress(page)).toHaveCount(0);
+    await Promise.all([live.close(), copy.close()]);
+  });
+
+  test("placing an order is logged as a POST; the basket and the total behave as their cases say", async ({ page, request }) => {
+    await page.goto("/benchmark/recovery/second-cart-item");
+    await page.getByRole("button", { name: "Add one to basket" }).click();
+    await expect(cartBadge(page)).toHaveText("Cart (1)");
+    await page.goto("/benchmark/recovery/wrong-total");
+    await page.getByRole("button", { name: "Refresh total" }).click();
+    await expect(progress(page)).toHaveText("Total: $121.00"); // $100.00 plus $20.00 delivery: the seeded defect
+    await page.goto("/benchmark/recovery/place-order");
+    await page.getByRole("button", { name: "Place order" }).click();
+    await expect(progress(page)).toHaveText("Order placed");
+    const log = (await (await request.get("/__test/requests")).json()) as { requests: { method: string; path: string }[] };
+    expect(log.requests).toContainEqual(expect.objectContaining({ method: "POST", path: "/benchmark/recovery/place-order" }));
+  });
+});
