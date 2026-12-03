@@ -485,6 +485,25 @@ function scoutField(facts: FieldFacts | null, how: "fill" | "select"): "safe" | 
   return how === "select" || ["input", "select", "textarea"].includes(facts.tag) ? "safe" : "unknown";
 }
 
+/** From this length a withheld value also counts inside a longer text; a shorter one is too likely part of something else. */
+const LONG_VALUE = 8;
+
+/**
+ * A letter or digit that continues a word. Not one of a script that puts no space between a value and the words (or
+ * particles) around it: there a value typed into a password field would never stand alone.
+ */
+const IN_WORD = String.raw`(?![\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}])[\p{L}\p{M}\p{N}]`;
+
+/** The decoded path segments and query values of a page address. */
+function addressParts(url: string): string[] {
+  if (!URL.canParse(url)) return [];
+  const { pathname, searchParams } = new URL(url);
+  const segments = pathname.split("/").map((segment) => {
+    try { return decodeURIComponent(segment); } catch { return segment; }
+  });
+  return [...segments, ...searchParams.values()];
+}
+
 /** What the generator is told about a field the recorder cannot describe. */
 const NO_FIELD_FACTS: FieldFacts = { tag: "input", type: null, name: null, label: null, placeholder: null, autocomplete: null, maxLength: null, min: null, max: null, pattern: null, options: [] };
 
@@ -742,9 +761,9 @@ class ExplorationRun {
   /** Scenarios that had their scout, and the scouts started this run (the scout's own limits). */
   private readonly scouted = new Set<string>();
   private runScouts = 0;
-  /** Only with a scout configured: the fill steps that typed into a `safe` field (`scoutField`), and the values typed into any other. */
+  /** Only with a scout configured: the fill steps that typed into a `safe` field (`scoutField`), and the values typed into any other (true: a password input). */
   private readonly safeFills = new Set<string>();
-  private readonly withheld = new Set<string>();
+  private readonly withheld = new Map<string, boolean>();
   private readonly visibleFacts: Set<string>;
   private readonly inputs: InputGenerator;
   /**
@@ -1069,18 +1088,24 @@ class ExplorationRun {
   }
 
   /**
-   * `stripSecrets` for text the scout gets: also without the values typed into a field that is, or may be, a password's
-   * (the requirement and the steps can spell them out). One under 4 characters goes only as a whole word ("1", not "17").
+   * `stripSecrets` for text the scout gets or wrote: also without the withheld values (the requirement and the steps can
+   * spell them out), each only as a whole word: "test" is not taken out of "latest". `keep`: withheld values left in.
    */
-  private stripForScout(text: string): string {
+  private stripForScout(text: string, keep: ReadonlySet<string> = new Set()): string {
     const secrets = new Set(this.secretValues());
     let out = text;
-    for (const value of [...new Set([...secrets, ...this.withheld])].sort((a, b) => b.length - a.length)) {
+    for (const value of [...new Set([...secrets, ...[...this.withheld.keys()].filter((v) => !keep.has(v))])].sort((a, b) => b.length - a.length)) {
       const body = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const short = value.length < 4 && !secrets.has(value);
-      out = out.replace(new RegExp(short ? `(?<![\\p{L}\\p{N}])${body}(?![\\p{L}\\p{N}])` : body, "gu"), "[REDACTED]");
+      out = secrets.has(value) ? out.split(value).join("[REDACTED]") : out.replace(new RegExp(`(?<!${IN_WORD})${body}(?!${IN_WORD})`, "gu"), "[REDACTED]");
     }
     return out;
+  }
+
+  /** Whether a page address carries a saved secret or a withheld value (a form sent by GET puts what was typed there). */
+  private addressLeaks(url: string): boolean {
+    const parts = addressParts(url);
+    const carries = (value: string, alone: boolean): boolean => parts.some((part) => (alone && part === value) || (value.length >= LONG_VALUE && part.includes(value)));
+    return this.secretValues().some((value) => carries(value, true)) || [...this.withheld].some(([value, password]) => carries(value, password));
   }
 
   /** Called after a value was typed, with the field as it was read before: marks the fill safe, or withholds its value. */
@@ -1092,11 +1117,11 @@ class ExplorationRun {
       if (scoutField(now, how) === "password") field = "password";
     }
     if (field === "safe") this.safeFills.add(stepId);
-    else this.withhold(value);
+    else this.withhold(value, field);
   }
 
-  private withhold(value: string): void {
-    if (value.trim()) this.withheld.add(value);
+  private withhold(value: string, field: ReturnType<typeof scoutField>): void {
+    if (field !== "safe" && value.trim()) this.withheld.set(value, field === "password" || this.withheld.get(value) === true);
   }
 
   /** The keys any scenario's steps or plans reference as a secret: such a key never crosses as a value, in any scenario. */
@@ -1142,12 +1167,10 @@ class ExplorationRun {
     // A plain anchor is not part of the page's address; a client-side route is, and the scout cannot be given it.
     const routeFragment = hashAt >= 0 && /^#[/!]/.test(pageUrl.slice(hashAt));
     const startUrl = hashAt >= 0 ? pageUrl.slice(0, hashAt) : pageUrl;
-    // A form sent by GET puts what was typed in the address: one with a withheld value is not given to the scout.
-    const typedInUrl = [...new URLSearchParams(startUrl.slice(startUrl.indexOf("?") + 1)).values()].some((v) => this.withheld.has(v));
     const state = {
       scouted: this.scouted, runScouts: this.runScouts, scenarioId: scenario.id, failed, allowanceMs,
       msLeft: this.ctx.deadlineAt ? this.ctx.deadlineAt.getTime() - this.ctx.now().getTime() : Number.POSITIVE_INFINITY,
-      reachable: deps.reachable && !routeFragment && !typedInUrl, currentHost: hostOf(pageUrl), targetHost: hostOf(this.ctx.request.targetUrl),
+      reachable: deps.reachable && !routeFragment && !this.addressLeaks(startUrl), currentHost: hostOf(pageUrl), targetHost: hostOf(this.ctx.request.targetUrl),
     };
     let skip = scoutSkipReason({ ...state, quotaOk: true });
     if (skip === null) {
@@ -1244,7 +1267,9 @@ class ExplorationRun {
     const usable = usableRoute(result);
     if (!usable) return null;
     // The route's text comes from the page: credential values are stripped from it before it is rendered and cut.
-    const clean = (text: string): string => this.stripSecrets(text);
+    // A literal is plan text the replanner has, and may name a control: it stays, unless it went into a password input.
+    const literals = new Set(this.steps.flatMap((s) => (s.inputRef?.source === "literal" && !this.withheld.get(s.inputRef.key) ? [s.inputRef.key] : [])));
+    const clean = (text: string): string => this.stripForScout(text, literals);
     const safe = {
       ...usable,
       steps: usable.steps.map((s) => ({ ...s, control: clean(s.control), ...(s.option ? { option: clean(s.option) } : {}) })),
@@ -1252,7 +1277,7 @@ class ExplorationRun {
     };
     // A literal is the requirement's own text (a search term): it may also be part of a control's name, so it is not masked.
     const masked = values.filter((v) => !fills.literalKeys.has(v.key));
-    return this.replan(scenario, planned, at, false, { guidance: this.stripSecrets(this.redactString(renderRoute(safe, masked))), guidanceFrom: "browser_use" });
+    return this.replan(scenario, planned, at, false, { guidance: clean(this.redactString(renderRoute(safe, masked))), guidanceFrom: "browser_use" });
   }
 
   /**
@@ -1261,7 +1286,10 @@ class ExplorationRun {
    */
   private scoutFills(done: PlannedStep[]): { fills: Parameters<typeof scoutValues>[0]; literalKeys: Set<string> } {
     const ids = new Set(done.map((s) => s.id));
-    const leaks = (text: string): boolean => this.stripForScout(text) !== text;
+    const secrets = this.secretValues();
+    const withheld = [...this.withheld.keys()];
+    const leaks = (text: string): boolean => secrets.some((secret) => text.includes(secret))
+      || withheld.some((value) => text === value || (value.length >= LONG_VALUE && text.includes(value)));
     const fills: Parameters<typeof scoutValues>[0] = [];
     const literalKeys = new Set<string>();
     for (const step of this.steps) {
@@ -1966,7 +1994,7 @@ class ExplorationRun {
       else chose = await this.recorder.select(this.page, located.element.selector, value);
     } catch (err) {
       this.rethrowIfFatal(err);
-      if (scoutField(before, how) === "password") this.withhold(value);
+      if (this.deps.recoveryScout) this.withhold(value, scoutField(before, how));
       await this.record({ ...base, outcome: "FAILED", error: firstLine(err) });
       return "failed";
     }
@@ -2042,6 +2070,7 @@ class ExplorationRun {
       else await this.recorder.fill(this.page, field.selector, input!.value);
     } catch (err) {
       this.rethrowIfFatal(err);
+      if (this.deps.recoveryScout && field.how !== "check") this.withhold(input!.value, scoutField(read, field.how));
       await this.record({ ...base, outcome: "FAILED", error: firstLine(err) });
       return;
     }

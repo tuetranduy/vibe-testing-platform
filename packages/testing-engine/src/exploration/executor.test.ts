@@ -3941,6 +3941,126 @@ describe("recovery scout", () => {
     });
   });
 
+  describe("what a withheld value hides (R13)", () => {
+    const LABEL: Partial<FieldFacts> = { tag: "label", type: null };
+    const PASSWORD: Partial<FieldFacts> = { type: "password" };
+    const UNREADABLE = null;
+    /**
+     * Types `value` into a field that reads as `facts` ("Fill Uno"), and `other` into a text input ("Fill Dos"), then gets
+     * stuck on the page at `address`.
+     */
+    const typing = async (o: { facts?: Partial<FieldFacts> | null; value: string; source?: "testData" | "secret" | "literal"; other?: string; requirement?: string; address?: string; fails?: boolean; step?: string; route?: RecoveryResult }) => {
+      const session = lost(TARGET, "Click the");
+      const observe = session.observe.bind(session);
+      session.observe = async (instruction: string) => {
+        const seen = await observe(instruction);
+        return instruction.includes("Fill Uno") ? { ...seen, elements: seen.elements.map((e) => ({ ...e, selector: "xpath=/html[1]/body[1]/uno[1]" })) } : seen;
+      };
+      const { recorder } = fakeRecorder();
+      recorder.describeField = async (_page, selector) => {
+        const facts = selector.includes("uno") ? (o.facts === undefined ? {} : o.facts) : {};
+        if (!facts) throw new Error("the field is gone");
+        return { ...FIELD, ...facts };
+      };
+      recorder.fill = async () => {
+        if (o.fails) throw new Error("recorder: fill failed: element is not enabled");
+        if (o.address) session.url = new URL(o.address, TARGET).href;
+      };
+      const source = o.source ?? "testData";
+      const { deps, inputs } = scoutDeps({}, () => o.route ?? found);
+      const r = replanner();
+      const { events } = await run({
+        deps, session, recorder, replanner: r.r,
+        plan: planOf(
+          step("navigate", "Open"),
+          step("fill", o.step ?? "Fill Uno", { inputRef: { source, key: source === "literal" ? o.value : "uno" } }),
+          ...(o.other === undefined ? [] : [step("fill", "Fill Dos", { inputRef: { source: "testData" as const, key: "dos" } })]),
+          step("click", grills),
+          step("capture_checkpoint", "Capture", { checkpoint: "after_add", criterionIds: ["AC-1"] }),
+        ),
+        requirement: { ...requirementWith([cartFact]), originalText: o.requirement ?? "Add the grill" },
+        ctxOptions: { testData: { uno: o.value, dos: o.other ?? "" }, ...(source === "secret" ? { secrets: { uno: o.value } } : {}) },
+      });
+      return { input: inputs[0], guidance: r.asked.find((a) => a.guidance)?.guidance, skipped: events.filter((e) => e.type === "recovery.skipped").map((e) => (e.payload as { reason: string }).reason) };
+    };
+
+    it.each([
+      { value: "1", facts: LABEL, other: "1 Main Street", text: "Add 1 iPhone 17", goal: "Add [REDACTED] iPhone 17" },
+      { value: "test", facts: PASSWORD, other: "test@shop.test", text: "See the latest offers", goal: "See the latest offers" },
+      { value: "Anna", facts: LABEL, other: "Anna Smith", text: "Greet Annabel, not Anna", goal: "Greet Annabel, not [REDACTED]" },
+      { value: "hunter2", facts: PASSWORD, other: "my-hunter2", text: "Type hunter2.", goal: "Type [REDACTED]." },
+      { value: "hunter2-value", facts: PASSWORD, other: "plain", text: "Type hunter2-values, hunter2-value", goal: "Type hunter2-values, [REDACTED]" },
+      { value: "\u0410\u043d\u043d\u0430", facts: LABEL, other: "plain", text: "\u0410\u043d\u043d\u0430\u0431\u0435\u043b\u044c \u0410\u043d\u043d\u0430", goal: "\u0410\u043d\u043d\u0430\u0431\u0435\u043b\u044c [REDACTED]" },
+      // Korean, Japanese and Chinese put no space between a value and the words around it.
+      { value: "hunter2", facts: PASSWORD, other: "plain", text: "hunter2\ub97c \uc785\ub825, \u5bc6\u7801hunter2\u7136\u540e, hunter2\u3092", goal: "[REDACTED]\ub97c \uc785\ub825, \u5bc6\u7801[REDACTED]\u7136\u540e, [REDACTED]\u3092" },
+    ])("$value hides only itself: $other crosses, the goal reads $goal", async ({ value, facts, other, text, goal }) => {
+      const { input } = await typing({ value, facts, other, requirement: text });
+      expect(input!.values.map((v) => v.value)).toEqual([other]);
+      expect(input!.goal).toContain(goal);
+    });
+
+    it.each([
+      { value: "hunter2", other: "hunter2", crosses: false },
+      { value: "hunter2", other: "a hunter2 b", crosses: true },
+      { value: "hunter22", other: "a-hunter22-b", crosses: false },
+    ])("a value $other, with $value typed into a password input: crosses $crosses", async ({ value, other, crosses }) => {
+      const { input } = await typing({ value, facts: PASSWORD, other });
+      expect(input!.values.map((v) => v.value)).toEqual(crosses ? [other] : []);
+    });
+
+    it.each([
+      { name: "a short value typed through a label", value: "1", facts: LABEL, address: "?step=1", skips: false },
+      { name: "a short value typed into an unreadable field", value: "de", facts: UNREADABLE, address: "?lang=de", skips: false },
+      { name: "a long value typed through a label", value: "hunter22", facts: LABEL, address: "?clave=x-hunter22", skips: true },
+      { name: "a short password, as a query value", value: "test", facts: PASSWORD, address: "?clave=test", skips: true },
+      { name: "a short password, as a path segment", value: "t st", facts: PASSWORD, address: "/login/t%20st/next", skips: true },
+      { name: "a short password inside another word", value: "test", facts: PASSWORD, address: "/latest?q=tests", skips: false },
+      { name: "a long password inside a path segment", value: "hunter22", facts: PASSWORD, address: "/in/x-hunter22", skips: true },
+      { name: "a saved secret, as a query value", value: "tokval-12345", source: "secret" as const, address: "?tok=tokval-12345", skips: true },
+      { name: "a saved secret inside a query value", value: "tokval-12345", source: "secret" as const, address: "?next=a:tokval-12345", skips: true },
+      { name: "a short saved secret, as a path segment", value: "tok", source: "secret" as const, address: "/in/tok", skips: true },
+      { name: "a short saved secret inside another word", value: "tok", source: "secret" as const, address: "/tokyo?q=stoke", skips: false },
+      { name: "a malformed path", value: "hunter22", facts: PASSWORD, address: "/in/%E0%A4%A/hunter22", skips: true },
+      { name: "a value typed into a text input", value: "me@shop.test", address: "?email=me%40shop.test", skips: false },
+    ])("$name in the page address: skips the scout $skips", async ({ value, facts, source, address, skips }) => {
+      const { input, skipped } = await typing({ value, address, ...(facts === undefined ? {} : { facts }), ...(source ? { source } : {}) });
+      expect(skipped).toEqual(skips ? ["unsupported_target"] : []);
+      expect(input === undefined).toBe(skips);
+    });
+
+    it.each([{ name: "a label", facts: LABEL }, { name: "an unreadable field", facts: UNREADABLE }])("failed typing into $name does not leak the literal", async ({ facts }) => {
+      const { input } = await typing({ value: "hunter2", source: "literal", facts, fails: true, step: "Fill Uno with hunter2" });
+      expect(input!.failed.description).toBe("Fill Uno with [REDACTED]");
+      expect(JSON.stringify(input)).not.toContain("hunter2");
+    });
+
+    it("failed typing into a required field the plan left empty withholds its value", async () => {
+      const { recorder } = fakeRecorder();
+      recorder.describeField = async () => ({ ...FIELD, type: "PASSWORD", label: "Clave" });
+      recorder.fill = async () => { throw new Error("recorder: fill failed: element is not enabled"); };
+      let scans = 0;
+      recorder.requiredEmptyFields = async () => ({ touched: true, fields: scans++ === 0 ? [{ selector: "xpath=/html[1]/body[1]/r[1]", how: "fill" }] : [] });
+      const { deps, inputs } = scoutDeps();
+      await run({
+        deps, recorder, session: lost(TARGET, "Click the"), ctxOptions: { testData: { clave: "hunter2" } },
+        requirement: { ...requirementWith([cartFact]), originalText: "Entrar con hunter2" },
+        plan: planOf(step("navigate", "Open"), step("submit", "Submit the form"), step("click", grills), step("capture_checkpoint", "Capture", { checkpoint: "after_add", criterionIds: ["AC-1"] })),
+      });
+      expect(inputs).toHaveLength(1);
+      expect(JSON.stringify(inputs[0])).not.toContain("hunter2");
+    });
+
+    it.each([
+      { what: "test data typed through a label", source: "testData" as const, facts: LABEL, shows: "[REDACTED] or Annabel" },
+      { what: "a literal typed into a password input", source: "literal" as const, facts: PASSWORD, shows: "[REDACTED] or Annabel" },
+      { what: "a literal typed through a label (it may name a control, R17)", source: "literal" as const, facts: LABEL, shows: "Anna or Annabel" },
+    ])("the guidance, with $what, reads $shows", async ({ source, facts, shows }) => {
+      const route: RecoveryResult = { ...found, route: { outcome: "found", steps: [{ action: "click", control: "button 'Anna or Annabel'", path: "/checkout" }], reached: "Payment" } };
+      const { guidance } = await typing({ value: "Anna", source, facts, route });
+      expect(guidance).toContain(`'${shows}'`);
+    });
+  });
+
   it("the scout input carries only target-host cookies and filtered values", async () => {
     const typedPlan = planOf(
       step("navigate", "Open"),
