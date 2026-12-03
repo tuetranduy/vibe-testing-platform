@@ -247,6 +247,11 @@ describe("/v1/settings/discovery: the recovery scout flag", () => {
     t.audit.length = 0;
   });
 
+  afterAll(async () => {
+    await setRecoveryEnabled(t.redis, TEST_TENANT_ID, false);
+    await t.redis.del(`browser-use:enabled:${TEST_TENANT_ID}`);
+  });
+
   it("admin reads recovery availability and flag", async () => {
     expect((await get()).json().recovery).toEqual({ available: false, enabled: false });
     t.deps.config.recoveryAvailable = true;
@@ -301,6 +306,21 @@ describe("/v1/settings/discovery: the recovery scout flag", () => {
     expect(res.json()).toEqual({ available: true, enabled: true, recovery: { available: true, enabled: true } });
     expect(await audited("settings.recovery.updated")).toHaveLength(1);
     expect(await audited("settings.discovery.updated")).toHaveLength(1);
+  });
+
+  it("a failed combined update leaves both flags unchanged", async () => {
+    t.deps.config.recoveryAvailable = true;
+    t.deps.config.discovery = { fixtureUrl: "http://demo-shop:4000/", tenantIds: [TEST_TENANT_ID] };
+    const set = vi.spyOn(t.redis, "set");
+    const mset = vi.spyOn(t.redis, "mset").mockRejectedValue(new Error("Redis unavailable"));
+    try {
+      expect((await put({ enabled: true, recovery: { enabled: true } })).statusCode).toBe(503);
+      expect(set).not.toHaveBeenCalled();
+      expect((await get()).json()).toEqual({ available: true, enabled: false, recovery: { available: true, enabled: false } });
+    } finally {
+      mset.mockRestore();
+      set.mockRestore();
+    }
   });
 
   it("a discovery-only PUT leaves the recovery flag alone", async () => {

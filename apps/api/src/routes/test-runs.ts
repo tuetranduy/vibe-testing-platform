@@ -1,5 +1,5 @@
 import { RunRepository } from "@platform/db";
-import { runAssistKey, runAssistAnswerKey, runAssistChannel, discoveryEnabled, setDiscoveryEnabled, recoveryEnabled, setRecoveryEnabled } from "@platform/event-bus";
+import { runAssistKey, runAssistAnswerKey, runAssistChannel, discoveryEnabled, setDiscoveryEnabled, recoveryEnabled, setRecoveryEnabled, setBrowserUseRollouts } from "@platform/event-bus";
 import { runScope, actorId, requireAdmin, requireUser } from "../auth/principal";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -74,20 +74,17 @@ export async function testRunRoutes(app: FastifyInstance, deps: ApiDeps): Promis
     const redis = deps.discoveryRollout;
     if (body.enabled !== undefined && !redis) throw discoveryUnavailable();
     if (body.recovery && !redis) throw recoveryUnavailable();
-    if (body.enabled !== undefined && redis) {
-      try {
-        await setDiscoveryEnabled(redis, tenantId, body.enabled);
-      } catch {
-        throw discoveryUnavailable();
-      }
+    try {
+      if (redis && body.enabled !== undefined && body.recovery) await setBrowserUseRollouts(redis, tenantId, body.enabled, body.recovery.enabled);
+      else if (redis && body.enabled !== undefined) await setDiscoveryEnabled(redis, tenantId, body.enabled);
+      else if (redis && body.recovery) await setRecoveryEnabled(redis, tenantId, body.recovery.enabled);
+    } catch {
+      throw body.enabled !== undefined ? discoveryUnavailable() : recoveryUnavailable();
+    }
+    if (body.enabled !== undefined) {
       await audit(deps, req, { action: "settings.discovery.updated", detail: { enabled: body.enabled } });
     }
-    if (body.recovery && redis) {
-      try {
-        await setRecoveryEnabled(redis, tenantId, body.recovery.enabled);
-      } catch {
-        throw recoveryUnavailable();
-      }
+    if (body.recovery) {
       await audit(deps, req, { action: "settings.recovery.updated", detail: { enabled: body.recovery.enabled } });
     }
     return rolloutState(tenantId);

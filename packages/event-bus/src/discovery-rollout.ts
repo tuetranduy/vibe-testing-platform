@@ -1,20 +1,20 @@
 import type { Redis } from "ioredis";
 import { bounded } from "./bounded";
 
-const key = (tenantId: string) => `browser-use:enabled:${tenantId}`;
+export const discoveryRolloutKey = (tenantId: string) => `browser-use:enabled:${tenantId}`;
 const attemptsKey = (tenantId: string, hour: number) => `browser-use:attempts:${tenantId}:${hour}`;
 
 /** A missing flag or a Redis outage closes discovery admission. Existing survey jobs can continue. */
 export async function discoveryEnabled(redis: Pick<Redis, "get"> | undefined, tenantId: string): Promise<boolean> {
   if (!redis) return false;
-  return bounded(redis.get(key(tenantId)).then((value) => value === "1"), false);
+  return bounded(redis.get(discoveryRolloutKey(tenantId)).then((value) => value === "1"), false);
 }
 
 export async function setDiscoveryEnabled(
   redis: Pick<Redis, "set" | "del">, tenantId: string, enabled: boolean,
 ): Promise<void> {
-  if (enabled) await redis.set(key(tenantId), "1");
-  else await redis.del(key(tenantId));
+  if (enabled) await redis.set(discoveryRolloutKey(tenantId), "1");
+  else await redis.del(discoveryRolloutKey(tenantId));
 }
 
 // INCR and its expiry in one step: a crash between them cannot leave a counter that never resets.

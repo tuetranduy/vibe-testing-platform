@@ -1,5 +1,6 @@
 import type { Redis } from "ioredis";
 import { bounded } from "./bounded";
+import { discoveryRolloutKey } from "./discovery-rollout";
 
 const key = (tenantId: string) => `browser-use:recovery:${tenantId}`;
 
@@ -14,4 +15,11 @@ export async function setRecoveryEnabled(
 ): Promise<void> {
   if (enabled) await redis.set(key(tenantId), "1");
   else await redis.del(key(tenantId));
+}
+
+/** A combined settings update takes effect in one Redis command. Both readers treat "0" as disabled. */
+export async function setBrowserUseRollouts(
+  redis: Pick<Redis, "mset">, tenantId: string, discovery: boolean, recovery: boolean,
+): Promise<void> {
+  await redis.mset(discoveryRolloutKey(tenantId), discovery ? "1" : "0", key(tenantId), recovery ? "1" : "0");
 }
