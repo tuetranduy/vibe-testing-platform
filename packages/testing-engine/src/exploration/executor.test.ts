@@ -7,6 +7,7 @@ import {
   ExplorationStepSchema,
   RecoveryScoutInputSchema,
   ModelProviderError,
+  StorageError,
   ObservedFactSchema,
   type CachedElement,
   type ElementRef,
@@ -3706,6 +3707,97 @@ describe("recovery scout", () => {
     });
   });
 
+  describe("fix round 2", () => {
+    const stepsWith = (...more: PlannedStep[]) => planOf(step("navigate", "Open"), ...more, step("click", grills), step("capture_checkpoint", "Capture", { checkpoint: "after_add", criterionIds: ["AC-1"] }));
+    const readable = (type: string | null = "text") => {
+      const { recorder } = fakeRecorder();
+      const reads: string[] = [];
+      recorder.describeField = async (_page, selector) => { reads.push(selector); if (type === null) throw new Error("the field is gone"); return { ...FIELD, type }; };
+      return { recorder, reads };
+    };
+    const stuck = () => lost(TARGET, "Click the");
+    const stop = { async ask() { return { kind: "stop" as const }; } };
+
+    it("no secret value crosses in a value's field, key or value (R12)", async () => {
+      const first = scoutDeps();
+      const named = stepsWith(step("fill", `Type the email to sign in with ${SECRET}`, { inputRef: { source: "testData", key: "email" } }));
+      await run({ deps: first.deps, plan: named, session: stuck(), recorder: readable().recorder, ctxOptions: { testData: { email: "me@shop.test" }, secrets: { password: SECRET } } });
+      expect(first.inputs).toHaveLength(1);
+      expect(first.inputs[0]!.values).toEqual([expect.objectContaining({ key: "email", value: "me@shop.test" })]);
+      expect(JSON.stringify(first.inputs[0])).not.toContain(SECRET);
+
+      const second = scoutDeps();
+      const literal = stepsWith(step("fill", "Type the term", { inputRef: { source: "literal", key: SECRET } }));
+      await run({ deps: second.deps, plan: literal, session: stuck(), recorder: readable().recorder, ctxOptions: { secrets: { password: SECRET } } });
+      expect(second.inputs).toHaveLength(1);
+      expect(second.inputs[0]!.values).toEqual([]);
+      expect(JSON.stringify(second.inputs[0])).not.toContain(SECRET);
+    });
+
+    it("a fill whose field type cannot be read is left out (R13)", async () => {
+      const gone = readable(null);
+      const { deps, inputs } = scoutDeps();
+      await run({ deps, plan: stepsWith(step("fill", "Type the email", { inputRef: { source: "testData", key: "email" } })), session: stuck(), recorder: gone.recorder, ctxOptions: { testData: { email: "me@shop.test" } } });
+      expect(inputs).toHaveLength(1);
+      expect(inputs[0]!.values).toEqual([]);
+      expect(JSON.stringify(inputs[0])).not.toContain("me@shop.test");
+    });
+
+    it("reads the field type before typing, and not at all without a scout (R13)", async () => {
+      const calls: string[] = [];
+      const { recorder } = readable();
+      const read = recorder.describeField!;
+      recorder.describeField = async (page, selector) => { calls.push("describe"); return read(page, selector); };
+      const fill = recorder.fill;
+      recorder.fill = async (page, selector, value) => { calls.push("fill"); return fill(page, selector, value); };
+      const { deps } = scoutDeps();
+      await run({ deps, plan: stepsWith(step("fill", "Type the email", { inputRef: { source: "testData", key: "email" } })), session: stuck(), recorder, ctxOptions: { testData: { email: "me@shop.test" } } });
+      expect(calls.slice(0, 2)).toEqual(["describe", "fill"]);
+
+      const without = readable();
+      await run({ deps: null, plan: stepsWith(step("fill", "Type the email", { inputRef: { source: "testData", key: "email" } })), session: stuck(), recorder: without.recorder, ctxOptions: { testData: { email: "me@shop.test" } }, assistance: stop });
+      expect(without.reads).toEqual([]);
+    });
+
+    it("a failing dependency that is an engine error never ends exploration (R16)", async () => {
+      const first = scoutDeps({ model: async () => { throw new ModelProviderError("the provider key is missing"); } });
+      const a = await run({ deps: first.deps, assistance: stop });
+      expect(first.inputs).toHaveLength(0);
+      expect(a.events.find((e) => e.type === "recovery.failed")?.payload).toMatchObject({ reason: "model_not_configured" });
+      expect(types(a.events, ["assistance.requested"])).toEqual(["assistance.requested"]);
+
+      const broken = async (): Promise<never> => { throw new StorageError("redis is down"); };
+      const second = scoutDeps({ enabled: broken });
+      const b = await run({ deps: second.deps, assistance: stop });
+      expect(types(b.events, ["recovery.", "assistance.requested"])).toEqual(["assistance.requested"]);
+
+      const third = scoutDeps({ quotaOk: broken });
+      const c = await run({ deps: third.deps, assistance: stop });
+      expect(c.events.find((e) => e.type === "recovery.skipped")?.payload).toMatchObject({ reason: "quota" });
+      expect(types(c.events, ["assistance.requested"])).toEqual(["assistance.requested"]);
+    });
+
+    it("a box the executor ticked is not a value (R17)", async () => {
+      const box = "xpath=/html[1]/body[1]/r[1]";
+      const { recorder } = readable();
+      const checks: string[] = [];
+      recorder.check = async (_page, selector) => void checks.push(selector);
+      let asked = 0;
+      recorder.requiredEmptyFields = async (_page, _submit, typed) => (asked++ === 0 ? { touched: typed.length > 0, fields: [{ selector: box, how: "check" as const }] } : { touched: true, fields: [] });
+      const describe = recorder.describeField!;
+      recorder.describeField = async (page, selector) => (selector === box ? { ...FIELD, type: "checkbox", label: "I accept the terms" } : describe(page, selector));
+      const { deps, inputs } = scoutDeps();
+      const form = stepsWith(
+        step("fill", "Type the email", { inputRef: { source: "testData", key: "email" } }),
+        step("submit", "Submit the registration form"),
+      );
+      await run({ deps, plan: form, session: stuck(), recorder, ctxOptions: { testData: { email: "me@shop.test" } } });
+      expect(checks).toEqual([box]);
+      expect(inputs).toHaveLength(1);
+      expect(inputs[0]!.values.map((v) => v.key)).toEqual(["email"]);
+    });
+  });
+
   it("the scout input carries only target-host cookies and filtered values", async () => {
     const typedPlan = planOf(
       step("navigate", "Open"),
@@ -3715,8 +3807,10 @@ describe("recovery scout", () => {
       step("capture_checkpoint", "Capture", { checkpoint: "after_add", criterionIds: ["AC-1"] }),
     );
     const inputs = scoutDeps();
+    const readable = fakeRecorder().recorder;
+    readable.describeField = async () => ({ ...FIELD, type: "text" });
     await run({
-      deps: inputs.deps, plan: typedPlan, session: lost(),
+      deps: inputs.deps, plan: typedPlan, session: lost(), recorder: readable,
       ctxOptions: { testData: { email: "me@shop.test" }, secrets: { password: SECRET } },
     });
     expect(inputs.inputs).toHaveLength(1);

@@ -731,8 +731,8 @@ class ExplorationRun {
   /** Scenarios that had their scout, and the scouts started this run (the scout's own limits). */
   private readonly scouted = new Set<string>();
   private runScouts = 0;
-  /** Ids of the fill steps that typed into a type=password field (read from the page when they ran). */
-  private readonly passwordFills = new Set<string>();
+  /** The field type each fill step typed into, read from the page BEFORE typing, only when a scout is configured; null: unreadable. */
+  private readonly fillTypes = new Map<string, string | null>();
   private readonly visibleFacts: Set<string>;
   private readonly inputs: InputGenerator;
   /**
@@ -1042,6 +1042,13 @@ class ExplorationRun {
     return [...values].sort((a, b) => b.length - a.length);
   }
 
+  /** The scout's own checks fail soft: only cancellation and the end of the exploration budget stop the run. */
+  private rethrowCancelOrBudget(err: unknown): void {
+    if (this.ctx.signal.aborted) throw this.ctx.signal.reason;
+    if (err instanceof CancelledError) throw err;
+    if (this.input.budget.aborted) throw new Stop("EXPLORATION_BUDGET_EXHAUSTED");
+  }
+
   /** Strips every credential value from free text, before any truncation could cut one in half. */
   private stripSecrets(text: string): string {
     let out = text;
@@ -1076,9 +1083,7 @@ class ExplorationRun {
       try {
         return { ok: true, value: await call() };
       } catch (err) {
-        if (this.ctx.signal.aborted) throw this.ctx.signal.reason;
-        if (err instanceof CancelledError) throw err;
-        this.rethrowIfFatal(err);
+        this.rethrowCancelOrBudget(err);
         this.deps.logger?.warn?.({ runId: this.ctx.runId, ...event, check: what }, "recovery scout check failed");
         return { ok: false };
       }
@@ -1123,8 +1128,7 @@ class ExplorationRun {
     try {
       storage = await this.page.context().storageState();
     } catch (err) {
-      if (this.ctx.signal.aborted) throw this.ctx.signal.reason;
-      this.rethrowIfFatal(err);
+      this.rethrowCancelOrBudget(err);
       return null;
     }
     const filtered = filterSession(storage, state.targetHost);
@@ -1214,20 +1218,25 @@ class ExplorationRun {
     const ids = new Set(done.map((s) => s.id));
     const passwordKeys = new Set<string>();
     for (const step of this.steps) {
-      if (step.kind === "fill" && step.inputRef && this.passwordFills.has(step.id)) passwordKeys.add(step.inputRef.key);
+      if (step.kind === "fill" && step.inputRef && this.fillTypes.get(step.id) === "password") passwordKeys.add(step.inputRef.key);
     }
+    const secrets = this.secretValues();
+    const leaks = (text: string): boolean => secrets.some((secret) => text.includes(secret));
     const fills: Parameters<typeof scoutValues>[0] = [];
     const literalKeys = new Set<string>();
     for (const step of this.steps) {
       const ref = step.inputRef;
       if (step.kind !== "fill" || step.outcome !== "SUCCESS" || !step.onGoldenPath || !ref || !step.plannedStepId || !ids.has(step.plannedStepId)) continue;
-      if (step.fillMethod === "check" || passwordKeys.has(ref.key)) continue;
-      const field = step.instruction.replace(/^By name: /, "").slice(0, 160);
+      if (step.fillMethod === "check") continue;
+      // Credential values are stripped from the field before it is cut to 160 characters.
+      const field = this.stripSecrets(step.instruction.replace(/^By name: /, "")).slice(0, 160);
       if (ref.source === "secret") { fills.push({ source: "secret", key: ref.key, field, value: "" }); continue; }
+      // An unreadable field type is not known to be safe: the fill stays out, like a password field's.
+      if (passwordKeys.has(ref.key) || !this.fillTypes.get(step.id)) continue;
       const data = this.ctx.request.testData;
       const value = ref.source === "literal" ? ref.key
         : Object.hasOwn(data, ref.key) ? String(data[ref.key] ?? "") : this.generated.get(ref.key);
-      if (value === undefined) continue;
+      if (value === undefined || leaks(ref.key) || leaks(value)) continue;
       if (ref.source === "literal") literalKeys.add(ref.key);
       fills.push({ source: ref.source, key: ref.key, field, value });
     }
@@ -1905,6 +1914,8 @@ class ExplorationRun {
       ...(generated ? { generatedValue: generated.value, llm: generated.llm } : {}),
     };
     let chose: "select" | "choose" | void = undefined;
+    // The scout needs the field's type before anything is typed (a field re-rendered afterwards cannot be read again).
+    const fieldType = this.deps.recoveryScout ? ((await describe())?.type ?? null) : null;
     try {
       if (radio && this.recorder.check) {
         const option = normalizeName(value);
@@ -1921,7 +1932,7 @@ class ExplorationRun {
       return "failed";
     }
     const recorded = await this.record({ ...base, outcome: "SUCCESS", onGoldenPath: true, ...(radio ? { fillMethod: "check" as const } : chose === "choose" ? { fillMethod: "choose" as const } : {}) });
-    if ((await describe())?.type === "password") this.passwordFills.add(recorded.id);
+    if (this.deps.recoveryScout) this.fillTypes.set(recorded.id, fieldType);
     if (how === "fill" && !radio) this.typed.push({ step, located, value, ...(generated ? { generatedValue: generated.value } : {}) });
     return "ok";
   }
@@ -1995,7 +2006,7 @@ class ExplorationRun {
       return;
     }
     const added = await this.record({ ...base, outcome: "SUCCESS", onGoldenPath: true });
-    if (facts.type === "password") this.passwordFills.add(added.id);
+    this.fillTypes.set(added.id, facts.type);
     if (field.how === "fill") {
       const element: ObservedElement = { selector: field.selector, description: name, method: "fill", arguments: [] };
       this.typed.push({
