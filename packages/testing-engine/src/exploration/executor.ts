@@ -1209,7 +1209,8 @@ class ExplorationRun {
     const timeoutSeconds = Math.min(MAX_DISCOVERY_SECONDS, Math.max(10, Math.floor(deps.allowanceSeconds - DISCOVERY_RESULT_GRACE_S)));
     const input: RecoveryScoutInput = {
       schemaVersion: "recovery.v1",
-      runId: this.ctx.runId,
+      // Each scout is its own job (the job service keys jobs by this id), within the contract's 128 characters.
+      runId: `${this.ctx.runId.slice(0, 125)}-r${this.runScouts + 1}`,
       startUrl,
       ...(deps.live ? { live: true as const } : {}),
       session: filtered.session,

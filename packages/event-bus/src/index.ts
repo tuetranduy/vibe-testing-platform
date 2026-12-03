@@ -6,3 +6,4 @@ export * from "./reaper";
 export * from "./revisions";
 export * from "./discovery-rollout";
 export * from "./discovery-scheduler";
+export * from "./recovery-rollout";

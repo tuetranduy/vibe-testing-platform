@@ -3454,6 +3454,21 @@ describe("recovery scout", () => {
     expect(events.find((e) => e.type === "recovery.failed")?.payload).toMatchObject({ reason: "timeout" });
   });
 
+  it("each scout of a run is its own job, with an id within the contract's limit", async () => {
+    const scenario = (id: string, n: number) => ({ id, title: `scenario ${id}`, criterionIds: [`AC-${id.slice(3)}`], steps: [
+      { id: `PS-${n}`, kind: "navigate" as const, description: "Open", criterionIds: [], destructive: false },
+      { id: `PS-${n + 1}`, kind: "click" as const, description: grills, criterionIds: [], destructive: false },
+      { id: `PS-${n + 2}`, kind: "capture_checkpoint" as const, description: "Capture", checkpoint: "after_add", criterionIds: [`AC-${id.slice(3)}`], destructive: false },
+    ] });
+    const two: TestPlan = { runId: "run_exec", requirementRevision: 1, scenarios: [scenario("SC-1", 1), scenario("SC-2", 4)], blockedCriteria: [], stopConditions: [] };
+    const first = scoutDeps();
+    await run({ deps: first.deps, plan: two });
+    expect(first.inputs.map((i) => i.runId)).toEqual(["run_exec-r1", "run_exec-r2"]);
+    const long = scoutDeps(); // scoutDeps parses every input against the contract
+    await run({ deps: long.deps, plan: two, onCtx: (c) => { c.ctx.runId = `run_${"x".repeat(124)}`; } });
+    expect(new Set(long.inputs.map((i) => i.runId)).size).toBe(2);
+  });
+
   it("one scout per scenario, two per run", async () => {
     let n = 0;
     const scenario = (id: string) => ({ id, title: `scenario ${id}`, criterionIds: [`AC-${id.slice(3)}`], steps: [

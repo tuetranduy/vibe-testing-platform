@@ -3,13 +3,15 @@ import { createAssistancePort, assistanceTimeoutMs } from "./assistance";
 import os from "node:os";
 import path from "node:path";
 import { discoveryAdmission, type DiscoveryEnv, type Env } from "@platform/config";
-import type { DiscoveryModel, LlmChoice, StoredTestRunRequest } from "@platform/contracts";
+import { DEFAULT_RECOVERY_SECONDS, type DiscoveryModel, type DiscoveryOutcomeReason, type DiscoveryOutcomeStatus, type LlmChoice, type StoredTestRunRequest } from "@platform/contracts";
 import { FindingRepository, type Database } from "@platform/db";
 import type { ArtifactStorage } from "@platform/storage";
-import { admitDiscoveryRun, discoveryEnabled, refundDiscoveryAttempt, reserveDiscoveryAttempt } from "@platform/event-bus";
+import { admitDiscoveryRun, discoveryEnabled, recoveryEnabled, refundDiscoveryAttempt, reserveDiscoveryAttempt } from "@platform/event-bus";
 import {
+  classifyDiscoveryResult,
   createFakeStages,
   createRealStages,
+  DiscoveryPortError,
   discoverStepRoutes,
   prepareVerifiedSite,
   readVerifiedSite,
@@ -17,9 +19,12 @@ import {
   type EngineStages,
   type ExploreStageDeps,
   type FakeEngineOptions,
+  type RecoveryScoutDeps,
+  type RecoveryScoutPort,
   type RunTestStageDeps,
   type AutonomousDiscoveryPort,
   type AutonomousSurveyDeps,
+  type StageContext,
   type WorkspaceConfig,
 } from "@platform/testing-engine";
 import type { WorkerLogger } from "./deps";
@@ -44,8 +49,31 @@ export type EngineConfig = Partial<
     | "RUNNER_TOKEN"
     | "BROWSER_USE_DISCOVERY_VERIFIED_SITES"
     | "BROWSER_USE_DISCOVERY_LIVE_INTERACTION"
+    | "BROWSER_USE_RECOVERY"
+    | "BROWSER_USE_RECOVERY_SECONDS"
   > & DiscoveryEnv
 >;
+
+const DEFAULT_HOURLY_LIMIT = 20;
+const SLOT_GRACE_MS = 30_000;
+
+/** The worker's client for the trusted broker (the launcher or the job service), or undefined without a transport. */
+function createBrowserUseClient(
+  config: EngineConfig, logger: WorkerLogger, options: { onCleanupError: () => void; runIdOf?: (jobId: unknown) => unknown },
+): (AutonomousDiscoveryPort & RecoveryScoutPort) | undefined {
+  const runIdOf = options.runIdOf ?? ((jobId) => jobId);
+  if (config.BROWSER_USE_DISCOVERY_LAUNCHER) {
+    return createBrowserUseDiscoveryClient(config.BROWSER_USE_DISCOVERY_LAUNCHER, {
+      onDiagnostic: (line) => logger.info({ runId: runIdOf(line.runId), source: "browser_use", diagnostic: line }, typeof line.event === "string" ? line.event : "browser use"),
+    });
+  }
+  if (config.BROWSER_USE_DISCOVERY_SERVICE_URL && config.BROWSER_USE_DISCOVERY_SERVICE_TOKEN) {
+    return createDiscoveryServiceClient(config.BROWSER_USE_DISCOVERY_SERVICE_URL, config.BROWSER_USE_DISCOVERY_SERVICE_TOKEN, {
+      onCleanupError: options.onCleanupError,
+    });
+  }
+  return undefined;
+}
 
 /**
  * The survey's Browser Use wiring. Always present, so a run the API admitted still records a typed outcome and
@@ -57,18 +85,8 @@ export function createDiscoveryDeps(
 ): AutonomousSurveyDeps {
   const admission = discoveryAdmission(config);
   const metrics = deps.metrics;
-  const port = !admission
-    ? undefined
-    : config.BROWSER_USE_DISCOVERY_LAUNCHER
-      ? createBrowserUseDiscoveryClient(config.BROWSER_USE_DISCOVERY_LAUNCHER, {
-        onDiagnostic: (line) => deps.logger.info({ runId: line.runId, source: "browser_use", diagnostic: line }, typeof line.event === "string" ? line.event : "browser use"),
-      })
-      : config.BROWSER_USE_DISCOVERY_SERVICE_URL && config.BROWSER_USE_DISCOVERY_SERVICE_TOKEN
-        ? createDiscoveryServiceClient(config.BROWSER_USE_DISCOVERY_SERVICE_URL, config.BROWSER_USE_DISCOVERY_SERVICE_TOKEN, {
-            onCleanupError: () => metrics?.discoveryCleanupErrors.inc(),
-          })
-        : undefined;
-  const hourlyLimit = config.BROWSER_USE_DISCOVERY_TENANT_HOURLY_LIMIT ?? 20;
+  const port = admission && createBrowserUseClient(config, deps.logger, { onCleanupError: () => metrics?.discoveryCleanupErrors.inc() });
+  const hourlyLimit = config.BROWSER_USE_DISCOVERY_TENANT_HOURLY_LIMIT ?? DEFAULT_HOURLY_LIMIT;
   // In-flight calls per worker process; Prometheus sums workers. The broker's own count is its health endpoint.
   const counted: AutonomousDiscoveryPort | undefined = port && {
     async discover(input, context) {
@@ -134,6 +152,78 @@ export function createDiscoveryDeps(
   };
 }
 
+/**
+ * The recovery scout's wiring: null unless BROWSER_USE_RECOVERY is on and this worker has a transport. The tenant's flag
+ * (`enabled`) holds for every run, verified sites included; quota and broker slots are the ones discovery uses.
+ */
+export function createRecoveryScout(
+  config: EngineConfig,
+  deps: Pick<EngineDeps, "discoveryRollout" | "logger" | "metrics" | "discoveryModel">,
+): (ctx: StageContext) => RecoveryScoutDeps | null {
+  const { metrics, discoveryRollout: redis } = deps;
+  const client = config.BROWSER_USE_RECOVERY !== "on" ? undefined : createBrowserUseClient(config, deps.logger, {
+    onCleanupError: () => metrics?.recoveryCleanupErrors.inc(),
+    // A scout's job id is its run's id plus `-r1` or `-r2`; the admin run log keeps only lines that name the run itself.
+    runIdOf: (jobId) => (typeof jobId === "string" ? jobId.replace(/-r\d+$/, "") : jobId),
+  });
+  if (!client) return () => null;
+  const allowanceSeconds = config.BROWSER_USE_RECOVERY_SECONDS ?? DEFAULT_RECOVERY_SECONDS;
+  const liveSites = config.BROWSER_USE_DISCOVERY_VERIFIED_SITES === "on" && config.BROWSER_USE_DISCOVERY_LIVE_INTERACTION === "on";
+  const fixtureOrigin = config.BROWSER_USE_DISCOVERY_FIXTURE_URL && new URL(config.BROWSER_USE_DISCOVERY_FIXTURE_URL).origin;
+
+  /** A free broker slot, taken at once or not at all: a scout must not use the slot a waiting discovery job was given. */
+  const takeSlot = async (tenantId: string, jobId: string, signal: AbortSignal): Promise<() => Promise<void>> => {
+    if (!redis) return async () => {};
+    const admission = await admitDiscoveryRun(redis, tenantId, jobId, {
+      capacity: config.BROWSER_USE_DISCOVERY_CAPACITY ?? 1, maxWaitMs: 0, leaseMs: allowanceSeconds * 1000 + SLOT_GRACE_MS, signal,
+    }).catch(() => null);
+    if (admission?.granted) return admission.release;
+    signal.throwIfAborted();
+    await refundDiscoveryAttempt(redis, tenantId);
+    throw new DiscoveryPortError("busy", "No Browser Use slot is free");
+  };
+
+  return (ctx) => {
+    const target = new URL(ctx.request.targetUrl);
+    const live = liveSites && target.protocol === "https:";
+    const port: RecoveryScoutPort = {
+      async scout(input, context) {
+        metrics?.recoveryActiveJobs.inc();
+        let release: (() => Promise<void>) | undefined;
+        try {
+          release = await takeSlot(ctx.tenantId, input.runId, context.signal);
+          const result = await client.scout(input, context);
+          metrics?.recoveryJobs.inc(classifyDiscoveryResult(result));
+          if (result.statistics?.modelCostUsd) metrics?.recoveryCost.inc(result.statistics.modelCostUsd);
+          return result;
+        } catch (error) {
+          metrics?.recoveryJobs.inc(scoutFailure(error, ctx.signal.aborted, context.signal.aborted));
+          throw error;
+        } finally {
+          await release?.().catch(() => {});
+          metrics?.recoveryActiveJobs.dec();
+        }
+      },
+    };
+    return {
+      port, allowanceSeconds, live,
+      reachable: live || target.origin === fixtureOrigin,
+      enabled: () => recoveryEnabled(redis, ctx.tenantId),
+      quotaOk: () => reserveDiscoveryAttempt(redis, ctx.tenantId, config.BROWSER_USE_DISCOVERY_TENANT_HOURLY_LIMIT ?? DEFAULT_HOURLY_LIMIT),
+      model: async () => (await deps.discoveryModel?.(ctx.tenantId, ctx.request)) ?? null,
+    };
+  };
+}
+
+/** The metric labels of a scout that returned no result, as discovery's outcomes name them. */
+function scoutFailure(error: unknown, cancelled: boolean, timedOut: boolean): { status: DiscoveryOutcomeStatus; reason: DiscoveryOutcomeReason } {
+  if (cancelled) return { status: "CANCELLED", reason: "cancelled" };
+  if (timedOut) return { status: "TIMED_OUT", reason: "worker_deadline" };
+  const failure = error instanceof DiscoveryPortError ? error.failure : "unavailable";
+  if (failure === "busy") return { status: "BUSY", reason: "broker_busy" };
+  return { status: "FAILED", reason: failure === "invalid_result" ? "invalid_result" : "broker_unavailable" };
+}
+
 /** Where reruns get their workspaces (Ruling R32): RUNNER_WORKSPACE_DIR / RUNNER_NODE_MODULES_DIR, with defaults. */
 export function rerunWorkspaceConfig(config: Pick<EngineConfig, "RUNNER_WORKSPACE_DIR" | "RUNNER_NODE_MODULES_DIR">): WorkspaceConfig {
   return {
@@ -196,6 +286,7 @@ export function createEngines(config: EngineConfig, deps: EngineDeps): Engines {
   // Phase C: an opted-in run may ask Browser Use once, mid-exploration, for the way to a step it cannot find.
   const discovery = createDiscoveryDeps(config, deps);
   if (discovery.port) exploration.findRoutes ??= (ctx, goal) => discoverStepRoutes(ctx, discovery, goal);
+  exploration.recoveryScout ??= createRecoveryScout(config, deps);
   const workspace = rerunWorkspaceConfig(config);
   const runTest = createRunTestDeps({
     db: deps.db,

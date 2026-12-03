@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RecoveryScoutInputSchema, type RecoveryScoutInput } from "@platform/contracts";
 import { DiscoveryPortError } from "@platform/testing-engine";
 import { createBrowserUseDiscoveryClient, createDiscoveryServiceClient, discoverySignature } from "./discovery-client";
 
@@ -167,5 +168,93 @@ describe("Browser Use launcher diagnostics (admin run logs)", () => {
     const discover = createBrowserUseDiscoveryClient(file, { onDiagnostic: (line) => void got.push(line) });
     await expect(discover.discover(input, { signal: AbortSignal.timeout(5000) })).resolves.toEqual(response);
     expect(got.map((l) => l.event)).toEqual(["discovery.progress", "container.exited"]);
+  });
+});
+
+describe("Browser Use recovery scout", () => {
+  const scoutInput: RecoveryScoutInput = {
+    schemaVersion: "recovery.v1", runId: "run_fixture-r1", startUrl: "http://localhost:4178/checkout?step=private-step",
+    session: { cookies: [], origins: [] }, goal: "Buy a grill from the shop.", done: ["Open the shop"],
+    failed: { description: "Click 'Continue'", error: "Not found" }, remaining: [], values: [{ key: "city", field: "City", value: "private-value" }],
+  };
+  const scoutResult = {
+    schemaVersion: "recovery.v1", runId: scoutInput.runId, status: "COMPLETED", reason: "ok",
+    route: { outcome: "found", steps: [{ action: "click", control: "button 'Continue to payment'", path: "/checkout" }] },
+  };
+  const token = "local-test-token-for-the-recovery-scout";
+  const remote = () => createDiscoveryServiceClient("http://127.0.0.1:4600", token);
+  const context = () => ({ signal: AbortSignal.timeout(5000) });
+  const job = (result?: unknown) => Response.json({ jobId: scoutInput.runId, agentSteps: 1, ...(result ? { result } : {}) }, { status: 202 });
+
+  it("scout posts a signed request to /internal/v1/recoveries and parses RecoveryResultSchema", async () => {
+    const calls: [URL, RequestInit][] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: URL, init: RequestInit) => {
+      calls.push([url, init]);
+      return init.method === "POST" ? job() : Response.json({ jobId: scoutInput.runId, agentSteps: 2, result: scoutResult });
+    }));
+    await expect(remote().scout(scoutInput, context())).resolves.toEqual(scoutResult);
+    expect(calls.map(([url, init]) => `${init.method} ${url.pathname}`)).toEqual([
+      "POST /internal/v1/recoveries", `GET /internal/v1/recoveries/${scoutInput.runId}`,
+    ]);
+    const post = calls[0]![1];
+    const headers = new Headers(post.headers);
+    expect(headers.get("idempotency-key")).toBe("run_fixture-r1:recovery.v1");
+    const [timestamp, nonce, signature] = headers.get("authorization")!.replace("Bearer ", "").split(".");
+    expect(signature).toBe(discoverySignature(token, "POST", "/internal/v1/recoveries", timestamp!, nonce!, "run_fixture-r1:recovery.v1", post.body as string));
+    expect(RecoveryScoutInputSchema.parse(JSON.parse(post.body as string))).toEqual(scoutInput);
+  });
+
+  it("scout throws invalid_result on a reply that breaks the schema", async () => {
+    for (const invalid of [{ ...scoutResult, route: undefined }, { ...scoutResult, runId: "run_other" }, response]) {
+      vi.stubGlobal("fetch", vi.fn(async () => job(invalid)));
+      await expect(remote().scout(scoutInput, context())).rejects.toMatchObject({ name: "DiscoveryPortError", failure: "invalid_result" });
+    }
+  });
+
+  it("scout reports a busy broker as busy, and its failures do not cool discovery down", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 429 })));
+    const client = remote();
+    await expect(client.scout(scoutInput, context())).rejects.toMatchObject({ failure: "busy" });
+    // An older job service without the recoveries route answers 404.
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 })));
+    await expect(client.scout(scoutInput, context())).rejects.toMatchObject({ failure: "unavailable" });
+    await expect(client.scout(scoutInput, context())).rejects.toMatchObject({ failure: "unavailable" });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ jobId: input.runId, agentSteps: 1, result: response }, { status: 202 })));
+    await expect(client.scout(scoutInput, context())).rejects.toThrow("cooling down");
+    await expect(client.discover(input, context())).resolves.toEqual(response);
+  });
+
+  it("launcher scout writes kind:\"recovery\" on stdin", async () => {
+    const expected = JSON.stringify({ kind: "recovery", ...scoutInput }) + "\n";
+    const client = launcher(`
+      let input = "";
+      process.stdin.setEncoding("utf8").on("data", (data) => input += data);
+      process.stdin.on("end", () => {
+        if (input !== ${JSON.stringify(expected)}) process.exit(2);
+        process.stdout.write(${JSON.stringify(JSON.stringify(scoutResult))});
+      });
+    `);
+    await expect(client.scout(scoutInput, context())).resolves.toEqual(scoutResult);
+  });
+
+  it("launcher scout throws invalid_result on a broken reply and never repeats the request in an error", async () => {
+    const broken = launcher('process.stdout.write("{}");');
+    await expect(broken.scout(scoutInput, context())).rejects.toMatchObject({ failure: "invalid_result" });
+    const failing = launcher("process.stdin.pipe(process.stderr); process.stdin.on('end', () => process.exit(1));");
+    const error = await failing.scout(scoutInput, context()).catch((e: Error) => e);
+    expect(error).toMatchObject({ failure: "unavailable" });
+    expect(String((error as Error).stack)).not.toMatch(/private-/);
+  });
+
+  it("a request over the 16 KB transport limit is refused without being sent", async () => {
+    const fetch = vi.fn(async () => job(scoutResult));
+    vi.stubGlobal("fetch", fetch);
+    const large = { ...scoutInput, done: Array.from({ length: 30 }, () => "é".repeat(300)) };
+    const client = remote();
+    for (let i = 0; i < 3; i++) await expect(client.scout(large, context())).rejects.toThrow("16 KB");
+    await expect(launcher(`process.stdout.write(${JSON.stringify(JSON.stringify(scoutResult))});`).scout(large, context())).rejects.toMatchObject({ failure: "unavailable" });
+    expect(fetch).not.toHaveBeenCalled();
+    // The broker is not at fault: the next request goes through.
+    await expect(client.scout(scoutInput, context())).resolves.toEqual(scoutResult);
   });
 });
