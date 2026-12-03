@@ -284,6 +284,27 @@ def test_recovery_request_rejects_session_over_12kb():
     parse_recovery_request(recovery_job(session={'cookies': cookies[:3], 'origins': []}))  # under the cap
 
 
+def test_recovery_session_is_measured_as_the_worker_sent_it():
+    # JSON.stringify writes -1 and 1798761600 without a fraction; measuring them as -1.0 would refuse a session at the cap.
+    from discovery_service.runner import cookie_params
+
+    def session(size):
+        cookies = [{'name': f'c{i}', 'value': 'v' * 1300, 'domain': 'shop.example', 'path': '/', 'expires': expires,
+                    'httpOnly': False, 'secure': True, 'sameSite': 'Lax'}
+                   for i, expires in enumerate([-1, -1, 1798761600, 1798761600, 1798761600.25, -1, 1798761600, -1])]
+        data = {'cookies': cookies, 'origins': []}
+        cookies[0]['value'] += 'v' * (size - len(json.dumps(data, separators=(',', ':')).encode()))
+        assert len(json.dumps(data, separators=(',', ':')).encode()) == size
+        return data
+
+    request = parse_recovery_request(recovery_job(session=session(12 * 1024)))
+    cookies = [cookie_params(c) for c in request.session.model_dump(mode='json')['cookies']]
+    assert [repr(c.get('expires')) for c in cookies] == [
+        'None', 'None', '1798761600', '1798761600', '1798761600.25', 'None', '1798761600', 'None']
+    with pytest.raises(ValueError):
+        parse_recovery_request(recovery_job(session=session(12 * 1024 + 1)))
+
+
 def test_recovery_session_cap_counts_utf8_bytes_not_characters():
     # 4096 chars of 3-byte text per cookie: small by characters, over 12 KB by bytes
     cookies = [{'name': f'c{i}', 'value': '\u20ac' * 1400, 'domain': 'shop.example', 'path': '/', 'expires': -1,

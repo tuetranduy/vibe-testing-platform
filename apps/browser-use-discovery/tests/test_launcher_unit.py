@@ -1,5 +1,8 @@
 import json
 import asyncio
+from pathlib import Path
+
+import pytest
 
 from discovery_service.launcher import Config, discover, docker_args
 from discovery_service.policy import match_target
@@ -355,6 +358,21 @@ def test_recover_blocks_a_start_url_off_the_fixture_origin():
     live = _recovery_request(startUrl='https://shop.example/checkout?step=2', live=True)
     response, _ = asyncio.run(recover(live, cfg))  # live sites are off in this config
     assert response.status == 'BLOCKED'
+
+
+@pytest.mark.parametrize('case', json.loads((Path(__file__).parent / 'recovery_pages.json').read_text()), ids=lambda c: c['page'][:60])
+def test_recovery_target_agrees_with_the_worker_on_the_stuck_page(case):
+    """packages/testing-engine's isScoutablePage is tested with the same table, so the two rule sets cannot drift apart."""
+    from discovery_service.launcher import recovery_target
+    from discovery_service.policy import PolicyError
+
+    cfg = Config('http://127.0.0.1:4599/', 'scripted', live_sites=True)
+    try:
+        recovery_target(cfg, case['page'], case['target'].startswith('https://'))
+        accepted = True
+    except PolicyError:
+        accepted = False
+    assert accepted is case['accepted']
 
 
 def test_browser_use_private_cdp_api_exists():

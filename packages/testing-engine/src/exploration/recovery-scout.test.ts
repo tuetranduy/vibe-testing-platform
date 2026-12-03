@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MAX_RECOVERY_REQUEST_BYTES, MAX_SESSION_BYTES, RecoveryScoutInputSchema, RecoverySessionSchema, type PlannedStep, type RecoveryResult, type RecoveryRoute, type RecoveryScoutInput } from "@platform/contracts";
-import { filterSession, fitRecoveryRequest, recoveryJobLine, renderRoute, scoutSkipReason, scoutValues, usableRoute } from "./recovery-scout";
+import pages from "../../../../apps/browser-use-discovery/tests/recovery_pages.json";
+import { filterSession, fitRecoveryRequest, isScoutablePage, recoveryJobLine, renderRoute, scoutSkipReason, scoutValues, usableRoute } from "./recovery-scout";
 
 const cookie = (domain: string, name = "c", value = "v") => ({
   name, value, domain, path: "/", expires: -1, httpOnly: false, secure: true, sameSite: "Lax" as const,
@@ -219,6 +220,31 @@ describe("scoutSkipReason", () => {
     expect(scoutSkipReason({ ...all, reachable: true, failed, scouted: new Set() })).toBe("run_limit");
     expect(scoutSkipReason({ ...all, reachable: true, failed, scouted: new Set(), runScouts: 0 })).toBe("no_budget");
     expect(scoutSkipReason({ ...all, reachable: true, failed, scouted: new Set(), runScouts: 0, msLeft: 1e9 })).toBe("quota");
+  });
+});
+
+describe("isScoutablePage", () => {
+  // The launcher's recovery_target is tested with the same table, so the two rule sets cannot drift apart.
+  it.each(pages)("$page on $target: $accepted", ({ page, target, accepted }) => {
+    expect(isScoutablePage(page, target)).toBe(accepted);
+  });
+  it("refuses another host and a page without an address", () => {
+    for (const page of ["https://other.example.com/", "https://shop.example.com.evil.example/", "about:blank", ""]) {
+      expect(isScoutablePage(page, "https://shop.example.com/")).toBe(false);
+    }
+  });
+});
+
+describe("malformed Unicode (the job service rejects it)", () => {
+  it("drops localStorage entries with a lone surrogate, and only those", () => {
+    const localStorage = [{ name: "ok", value: "\u{1F600}" }, { name: "cut", value: "x\uD83D" }, { name: "n\uDE00", value: "x" }];
+    const { session, truncated } = filterSession({ cookies: [], origins: [{ origin: "https://a.example", localStorage }] }, "a.example");
+    expect(session.origins[0]!.localStorage.map((e) => e.name)).toEqual(["ok"]);
+    expect(truncated).toBe(true);
+  });
+  it("repairs a field name and skips a value or key that cannot be sent as typed", () => {
+    const fill = { source: "testData" as const, key: "city", field: "City \uD83D", value: "Hue" };
+    expect(scoutValues([fill, { ...fill, key: "a", value: "\uD83D" }, { ...fill, key: "b\uD83D" }], [])).toEqual([{ key: "city", field: "City \uFFFD", value: "Hue" }]);
   });
 });
 

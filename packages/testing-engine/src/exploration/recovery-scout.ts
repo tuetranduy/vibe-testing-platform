@@ -1,3 +1,4 @@
+/// <reference lib="es2024.string" />
 import { isIP } from "node:net";
 import {
   MAX_RECOVERY_REQUEST_BYTES,
@@ -69,7 +70,9 @@ export function filterSession(state: StorageStateLike, targetHost: string, maxBy
     } else {
       for (const entry of entries) {
         const candidate: RecoverySession = { cookies, origins: [{ origin: origin.origin, localStorage: [...kept, entry] }] };
-        if (!fitsContract({ cookies: [], origins: [{ origin: origin.origin, localStorage: [entry] }] })) { truncated = true; continue; }
+        // The job service rejects malformed Unicode.
+        const wellFormed = entry.name.isWellFormed() && entry.value.isWellFormed();
+        if (!wellFormed || !fitsContract({ cookies: [], origins: [{ origin: origin.origin, localStorage: [entry] }] })) { truncated = true; continue; }
         if (bytes(candidate) > maxBytes) { truncated = true; break; }
         kept.push(entry);
       }
@@ -125,10 +128,11 @@ export function scoutValues(
   for (const fill of fills) {
     if (fill.source === "secret" || secrets.has(norm(fill.key))) continue;
     if (PASSWORD_LIKE.test(fill.field) || PASSWORD_LIKE.test(fill.key)) continue;
+    if (!fill.key.isWellFormed() || !fill.value.isWellFormed()) continue;
     if (fill.key.length > 80 || fill.field.length > 160 || fill.value.length > 500) continue;
     if (seen.has(fill.key)) continue;
     seen.add(fill.key);
-    values.push({ key: fill.key, field: fill.field, value: fill.value });
+    values.push({ key: fill.key, field: fill.field.toWellFormed(), value: fill.value });
     if (values.length === MAX_VALUES) break;
   }
   return values;
@@ -185,6 +189,18 @@ export function renderRoute(route: RecoveryRoute, values: RecoveryScoutInput["va
     controls[longest] = cut(target, Math.max(20, target.length - over));
   }
   return build();
+}
+
+/**
+ * Whether the job service accepts a stuck page (without its fragment) as the scout's start: on the target's own origin, with
+ * a path and query it allows. The launcher's `recovery_target` has the same rules; recovery_pages.json tests both.
+ */
+export function isScoutablePage(page: string, targetUrl: string): boolean {
+  const { origin, protocol } = new URL(targetUrl);
+  if (!page.startsWith(origin)) return false;
+  const [, path] = /^(\/[\w.~/-]*)(?:\?[\w.~%!$&'()*+,;=:@/?-]*)?$/.exec(page.slice(origin.length)) ?? [];
+  if (path === undefined || page.length > 2048) return false;
+  return !path.includes("..") && !path.includes("//") && (protocol !== "https:" || path.length <= 180);
 }
 
 /** Why no scout runs for this failed step, or null. The first matching reason wins. */

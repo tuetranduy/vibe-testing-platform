@@ -3497,6 +3497,28 @@ describe("recovery scout", () => {
     expect([asked, read, inputs.length]).toEqual([0, 0, 0]);
   });
 
+  it.each(["https://shop.test/a,b", "https://shop.test/cart?f[a]=1", "https://shop.test:8443/cart", "http://shop.test/cart"])(
+    "a stuck page the job service refuses uses no quota and sends no session: %s", async (url) => {
+      const session = lost(url);
+      // The plan's first step would leave the stuck page for another one.
+      session.navigate = async () => ({ url });
+      let read = 0;
+      Object.assign(session.page, { context: () => ({ storageState: async () => { read++; return { cookies: [], origins: [] }; } }) });
+      let asked = 0;
+      const { deps, inputs } = scoutDeps({ quotaOk: async () => { asked++; return true; } });
+      const { events } = await run({ deps, session });
+      expect(events.find((e) => e.type === "recovery.skipped")?.payload).toMatchObject({ reason: "unsupported_target" });
+      expect([asked, read, inputs.length]).toEqual([0, 0, 0]);
+    });
+
+  it("text cut through an emoji is still well-formed", async () => {
+    const { deps, inputs } = scoutDeps();
+    const requirement = { ...requirementWith([cartFact]), originalText: "\u{1F600}".repeat(600) };
+    for (const pad of ["", "x"]) await run({ deps, requirement: { ...requirement, originalText: pad + requirement.originalText } });
+    expect(inputs).toHaveLength(2);
+    for (const input of inputs) expect(recoveryJobLine(input)).not.toMatch(/\\ud[89a-f]/);
+  });
+
   it("one scout per scenario, two per run", async () => {
     let n = 0;
     const scenario = (id: string) => ({ id, title: `scenario ${id}`, criterionIds: [`AC-${id.slice(3)}`], steps: [

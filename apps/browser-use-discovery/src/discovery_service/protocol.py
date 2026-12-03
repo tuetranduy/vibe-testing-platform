@@ -413,7 +413,7 @@ class RecoveryCookie(_Strict):
     value: str = Field(max_length=4096)
     domain: str = Field(max_length=255)
     path: str = Field(max_length=1024)
-    expires: float
+    expires: int | float  # an int stays one: the session is measured as it was sent (-1, not -1.0)
     httpOnly: bool = Field(strict=True)
     secure: bool = Field(strict=True)
     sameSite: Literal['Strict', 'Lax', 'None']

@@ -1,3 +1,4 @@
+/// <reference lib="es2024.string" />
 import { randomBytes } from "node:crypto";
 import {
   BrowserProviderError,
@@ -35,7 +36,7 @@ import {
 } from "@platform/contracts";
 import { DiscoveryPortError } from "../discovery/port";
 import { DISCOVERY_RESULT_GRACE_S } from "../discovery/run-job";
-import { fitRecoveryRequest, renderRoute, scoutSkipReason, scoutValues, usableRoute, type RecoveryScoutPort } from "./recovery-scout";
+import { fitRecoveryRequest, isScoutablePage, renderRoute, scoutSkipReason, scoutValues, usableRoute, type RecoveryScoutPort } from "./recovery-scout";
 import { assertActionAllowed, type ActionPolicy } from "@platform/security";
 import {
   ExplorerSessionClosedError,
@@ -1170,7 +1171,8 @@ class ExplorationRun {
     const state = {
       scouted: this.scouted, runScouts: this.runScouts, scenarioId: scenario.id, failed, allowanceMs,
       msLeft: this.ctx.deadlineAt ? this.ctx.deadlineAt.getTime() - this.ctx.now().getTime() : Number.POSITIVE_INFINITY,
-      reachable: deps.reachable && !routeFragment && !this.addressLeaks(startUrl), currentHost: hostOf(pageUrl), targetHost: hostOf(this.ctx.request.targetUrl),
+      reachable: deps.reachable && !routeFragment && isScoutablePage(startUrl, this.ctx.request.targetUrl) && !this.addressLeaks(startUrl),
+      currentHost: hostOf(pageUrl), targetHost: hostOf(this.ctx.request.targetUrl),
     };
     let skip = scoutSkipReason({ ...state, quotaOk: true });
     if (skip === null) {
@@ -1188,9 +1190,10 @@ class ExplorationRun {
     }
 
     // Credential values go first, then key-based redaction, then the cut: a cut could split a value the strip would miss.
+    // The cut can also split an emoji, which the job service would reject.
     const limit = (text: string, max: number): string => {
       const clean = this.redactString(this.stripForScout(text));
-      return clean.length <= max ? clean : `${clean.slice(0, max - 1).trimEnd()}\u2026`;
+      return (clean.length <= max ? clean : `${clean.slice(0, max - 1).trimEnd()}\u2026`).toWellFormed();
     };
     let storage;
     try {
