@@ -10,20 +10,20 @@ const size = (s: unknown) => Buffer.byteLength(JSON.stringify(s), "utf8");
 
 describe("filterSession", () => {
   it("keeps a .shop.example cookie for host www.shop.example", () => {
-    const { session, cookieCount } = filterSession({ cookies: [cookie(".shop.example")], origins: [] }, "www.shop.example");
+    const { session, cookieCount } = filterSession({ cookies: [cookie(".shop.example")], origins: [] }, "https://www.shop.example");
     expect(session.cookies).toHaveLength(1);
     expect(cookieCount).toBe(1);
   });
   it("drops api.shop.example host-only and other.example cookies", () => {
     const { session } = filterSession(
       { cookies: [cookie("api.shop.example"), cookie("other.example"), cookie("www.shop.example", "ok")], origins: [] },
-      "www.shop.example",
+      "https://www.shop.example",
     );
     expect(session.cookies.map((c) => c.name)).toEqual(["ok"]);
   });
   it("matches by domain suffix only for a leading dot, never a bare TLD, never an IP", () => {
     const host = "shop.example.com";
-    const match = (domain: string, h = host) => filterSession({ cookies: [cookie(domain)], origins: [] }, h).session.cookies.length === 1;
+    const match = (domain: string, h = host) => filterSession({ cookies: [cookie(domain)], origins: [] }, `https://${h}`).session.cookies.length === 1;
     expect(match(".example.com")).toBe(true);
     expect(match("evilexample.com")).toBe(false);
     expect(match(".com")).toBe(false);
@@ -36,9 +36,11 @@ describe("filterSession", () => {
       cookies: [],
       origins: [
         { origin: "https://other.example", localStorage: [{ name: "a", value: "1" }] },
+        { origin: "http://www.shop.example", localStorage: [{ name: "http", value: "wrong-scheme" }] },
+        { origin: "https://www.shop.example:8443", localStorage: [{ name: "alt", value: "wrong-port" }] },
         { origin: "https://www.shop.example", localStorage: [{ name: "b", value: "2" }] },
       ],
-    }, "www.shop.example");
+    }, "https://www.shop.example");
     expect(session.origins).toEqual([{ origin: "https://www.shop.example", localStorage: [{ name: "b", value: "2" }] }]);
   });
   it("truncates the largest localStorage entries first and reports truncated: true", () => {
@@ -47,7 +49,7 @@ describe("filterSession", () => {
       { name: "huge", value: "z".repeat(4096) }, { name: "small", value: "s" },
       { name: "huge2", value: "z".repeat(4096) },
     ];
-    const { session, truncated } = filterSession({ cookies: [], origins: [{ origin: "https://a.example", localStorage: entries }] }, "a.example");
+    const { session, truncated } = filterSession({ cookies: [], origins: [{ origin: "https://a.example", localStorage: entries }] }, "https://a.example");
     expect(truncated).toBe(true);
     const names = session.origins[0]!.localStorage.map((e) => e.name);
     expect(names).toContain("small");
@@ -56,7 +58,7 @@ describe("filterSession", () => {
   });
   it("never exceeds 12 KB serialized and always parses, even when cookies alone are too large", () => {
     const cookies = Array.from({ length: 10 }, (_, i) => cookie("a.example", `c${i}`, "v".repeat(2000)));
-    const { session, truncated, cookieCount } = filterSession({ cookies, origins: [] }, "a.example");
+    const { session, truncated, cookieCount } = filterSession({ cookies, origins: [] }, "https://a.example");
     expect(truncated).toBe(true);
     expect(size(session)).toBeLessThanOrEqual(MAX_SESSION_BYTES);
     expect(cookieCount).toBe(session.cookies.length);
@@ -64,7 +66,7 @@ describe("filterSession", () => {
     expect(RecoverySessionSchema.safeParse(session).success).toBe(true);
   });
   it("drops a cookie with a 5000-char value and reports truncated", () => {
-    const { session, truncated } = filterSession({ cookies: [cookie("a.example", "big", "v".repeat(5000)), cookie("a.example", "ok")], origins: [] }, "a.example");
+    const { session, truncated } = filterSession({ cookies: [cookie("a.example", "big", "v".repeat(5000)), cookie("a.example", "ok")], origins: [] }, "https://a.example");
     expect(session.cookies.map((c) => c.name)).toEqual(["ok"]);
     expect(truncated).toBe(true);
     expect(RecoverySessionSchema.safeParse(session).success).toBe(true);
@@ -72,13 +74,13 @@ describe("filterSession", () => {
   it("drops a localStorage entry with a 5000-char value and reports truncated", () => {
     const { session, truncated } = filterSession({
       cookies: [], origins: [{ origin: "https://a.example", localStorage: [{ name: "big", value: "v".repeat(5000) }, { name: "ok", value: "1" }] }],
-    }, "a.example");
+    }, "https://a.example");
     expect(session.origins[0]!.localStorage.map((e) => e.name)).toEqual(["ok"]);
     expect(truncated).toBe(true);
     expect(RecoverySessionSchema.safeParse(session).success).toBe(true);
   });
   it("reports truncated: false when everything fits", () => {
-    expect(filterSession({ cookies: [cookie("a.example")], origins: [] }, "a.example").truncated).toBe(false);
+    expect(filterSession({ cookies: [cookie("a.example")], origins: [] }, "https://a.example").truncated).toBe(false);
   });
 });
 
@@ -127,6 +129,15 @@ describe("usableRoute", () => {
 });
 
 describe("renderRoute", () => {
+  it("treats dollar signs in value keys as literal replacement text", () => {
+    const route: RecoveryRoute = {
+      outcome: "found", steps: [{ action: "click", control: "button 'Use private-address@example.test'", path: "/" }],
+    };
+    const guidance = renderRoute(route, [{ key: "saved-$&", field: "Email", value: "private-address@example.test" }]);
+    expect(guidance).toContain("the value for saved-$&");
+    expect(guidance).not.toContain("private-address@example.test");
+  });
+
   const route = {
     outcome: "found", reached: "Payment page",
     steps: [
@@ -238,7 +249,7 @@ describe("isScoutablePage", () => {
 describe("malformed Unicode (the job service rejects it)", () => {
   it("drops localStorage entries with a lone surrogate, and only those", () => {
     const localStorage = [{ name: "ok", value: "\u{1F600}" }, { name: "cut", value: "x\uD83D" }, { name: "n\uDE00", value: "x" }];
-    const { session, truncated } = filterSession({ cookies: [], origins: [{ origin: "https://a.example", localStorage }] }, "a.example");
+    const { session, truncated } = filterSession({ cookies: [], origins: [{ origin: "https://a.example", localStorage }] }, "https://a.example");
     expect(session.origins[0]!.localStorage.map((e) => e.name)).toEqual(["ok"]);
     expect(truncated).toBe(true);
   });
@@ -261,7 +272,7 @@ describe("fitRecoveryRequest", () => {
   const steps = (n: number, length: number, text = "é") => Array.from({ length: n }, (_, i) => `${i} `.padEnd(length, text));
   const values = (n: number, length: number) => Array.from({ length: n }, (_, i) => ({ key: `key${i}`, field: `Field ${i}`, value: "w".repeat(length) }));
   const fit = (over: Partial<RecoveryScoutInput>, entries = 20) => {
-    const fitted = fitRecoveryRequest(request(over), state(entries), host);
+    const fitted = fitRecoveryRequest(request(over), state(entries));
     // Valid, and within the limit exactly as the launcher gets it.
     const input = RecoveryScoutInputSchema.parse(fitted.input);
     expect(Buffer.byteLength(recoveryJobLine(input), "utf8")).toBeLessThanOrEqual(MAX_RECOVERY_REQUEST_BYTES);

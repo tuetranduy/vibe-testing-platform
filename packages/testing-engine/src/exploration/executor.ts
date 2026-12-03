@@ -36,7 +36,7 @@ import {
 } from "@platform/contracts";
 import { DiscoveryPortError } from "../discovery/port";
 import { DISCOVERY_RESULT_GRACE_S } from "../discovery/run-job";
-import { fitRecoveryRequest, isScoutablePage, renderRoute, scoutSkipReason, scoutValues, usableRoute, type RecoveryScoutPort } from "./recovery-scout";
+import { fitRecoveryRequest, isPasswordLike, isScoutablePage, renderRoute, scoutSkipReason, scoutValues, usableRoute, type RecoveryScoutPort } from "./recovery-scout";
 import { assertActionAllowed, type ActionPolicy } from "@platform/security";
 import {
   ExplorerSessionClosedError,
@@ -482,7 +482,7 @@ interface StepDraft {
  */
 function scoutField(facts: FieldFacts | null, how: "fill" | "select"): "safe" | "password" | "unknown" {
   if (!facts) return "unknown";
-  if (facts.type?.toLowerCase() === "password") return "password";
+  if ([facts.type, facts.name, facts.label, facts.placeholder, facts.autocomplete].some((field) => field && isPasswordLike(field))) return "password";
   return how === "select" || ["input", "select", "textarea"].includes(facts.tag) ? "safe" : "unknown";
 }
 
@@ -495,14 +495,14 @@ const LONG_VALUE = 8;
  */
 const IN_WORD = String.raw`(?![\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}])[\p{L}\p{M}\p{N}]`;
 
-/** The decoded path segments and query values of a page address. */
+/** The decoded path segments and query entries of a page address. */
 function addressParts(url: string): string[] {
   if (!URL.canParse(url)) return [];
   const { pathname, searchParams } = new URL(url);
   const segments = pathname.split("/").map((segment) => {
     try { return decodeURIComponent(segment); } catch { return segment; }
   });
-  return [...segments, ...searchParams.values()];
+  return [...segments, ...searchParams.keys(), ...searchParams.values()];
 }
 
 /** What the generator is told about a field the recorder cannot describe. */
@@ -1090,14 +1090,16 @@ class ExplorationRun {
 
   /**
    * `stripSecrets` for text the scout gets or wrote: also without the withheld values (the requirement and the steps can
-   * spell them out), each only as a whole word: "test" is not taken out of "latest". `keep`: withheld values left in.
+   * spell them out). Short withheld values match as whole words. `keep` lists withheld values to leave in.
    */
   private stripForScout(text: string, keep: ReadonlySet<string> = new Set()): string {
     const secrets = new Set(this.secretValues());
     let out = text;
     for (const value of [...new Set([...secrets, ...[...this.withheld.keys()].filter((v) => !keep.has(v))])].sort((a, b) => b.length - a.length)) {
       const body = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      out = secrets.has(value) ? out.split(value).join("[REDACTED]") : out.replace(new RegExp(`(?<!${IN_WORD})${body}(?!${IN_WORD})`, "gu"), "[REDACTED]");
+      out = secrets.has(value) || value.length >= LONG_VALUE
+        ? out.split(value).join("[REDACTED]")
+        : out.replace(new RegExp(`(?<!${IN_WORD})${body}(?!${IN_WORD})`, "gu"), "[REDACTED]");
     }
     return out;
   }
@@ -1106,7 +1108,8 @@ class ExplorationRun {
   private addressLeaks(url: string): boolean {
     const parts = addressParts(url);
     const carries = (value: string, alone: boolean): boolean => parts.some((part) => (alone && part === value) || (value.length >= LONG_VALUE && part.includes(value)));
-    return this.secretValues().some((value) => carries(value, true)) || [...this.withheld].some(([value, password]) => carries(value, password));
+    return this.secretValues().some((value) => parts.some((part) => part.includes(value))) ||
+      [...this.withheld].some(([value, password]) => carries(value, password));
   }
 
   /** Called after a value was typed, with the field as it was read before: marks the fill safe, or withholds its value. */
@@ -1159,7 +1162,12 @@ class ExplorationRun {
     };
     const enabled = await guarded("enabled", () => deps.enabled());
     if (!enabled.ok || !enabled.value) return null;
-    if (this.mayHaveRun(failed) || this.pageClosed() || this.plannedCount >= this.max) return null;
+    if (isDestructiveStep(failed) || this.pageClosed() || this.plannedCount >= this.max) return null;
+    const pending = planned.slice(at + 1);
+    const destructive = pending.filter(isDestructiveStep);
+    if (destructive.length > 15) return null;
+    const nearby = new Set(pending.filter((step) => !isDestructiveStep(step)).slice(0, 15 - destructive.length));
+    const remaining = pending.filter((step) => nearby.has(step) || isDestructiveStep(step));
 
     const allowanceMs = deps.allowanceSeconds * 1000;
     const hostOf = (url: string): string => { try { return new URL(url).hostname; } catch { return ""; } };
@@ -1218,11 +1226,11 @@ class ExplorationRun {
       goal,
       done: planned.slice(0, at).slice(-30).map((s) => limit(s.description, 300)),
       failed: { description: limit(failed.description, 300), error: limit(reason, 500) },
-      remaining: planned.slice(at + 1, at + 16).map((s) => ({ description: limit(s.description, 300), destructive: isDestructiveStep(s) })),
+      remaining: remaining.map((s) => ({ description: limit(s.description, 300), destructive: isDestructiveStep(s) })),
       values,
       ...(model.value ? { model: model.value } : {}),
       timeoutSeconds,
-    }, storage, state.targetHost);
+    }, storage, (text) => this.stripForScout(text) !== text);
 
     this.scouted.add(scenario.id);
     this.runScouts++;
@@ -1446,7 +1454,7 @@ class ExplorationRun {
         this.rethrowIfFatal(err);
       }
       if (this.pageClosed()) return { steps: null, reason: "model_failed", issues: undefined } as const;
-      this.rethrowIfFatal(err);
+      if (guidanceFrom !== "browser_use") this.rethrowIfFatal(err);
       return { steps: null, reason: "model_failed", issues: undefined } as const;
     });
     if (this.input.budget.aborted) return rejected("budget_aborted");
@@ -1983,7 +1991,10 @@ class ExplorationRun {
     };
     let chose: "select" | "choose" | void = undefined;
     // The scout needs the field read before anything is typed (a field re-rendered afterwards cannot be read again).
-    const before = this.deps.recoveryScout ? await describe() : null;
+    const before = this.deps.recoveryScout ? await describe().catch((err: unknown) => {
+      this.rethrowCancelOrBudget(err);
+      return null;
+    }) : null;
     try {
       if (radio && this.recorder.check) {
         const option = normalizeName(value);

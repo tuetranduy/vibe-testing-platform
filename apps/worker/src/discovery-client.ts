@@ -61,7 +61,7 @@ export function discoverySignature(
 /** The launcher owns the isolated container. Its stdin/stdout carry one request and one response. */
 export interface BrowserUseLauncherOptions {
   /**
-   * Admin run logs: each JSON diagnostics line (≤ 512 chars) the launcher writes for this run. Its contract
+   * Admin run logs: bounded JSON diagnostics lines from the launcher for this run. Their contract
    * keeps page text, model output and agent code out of them.
    */
   onDiagnostic?: (line: Record<string, unknown>) => void;
@@ -85,7 +85,7 @@ export function createBrowserUseDiscoveryClient(launcher: string, options: Brows
       });
       if (child.stderr && (onProgress || options.onDiagnostic)) {
         createInterface({ input: child.stderr }).on("line", (line) => {
-          if (line.length > 512 || signal.aborted) return;
+          if (line.length > (kind.path === RECOVERY.path ? 2048 : 512) || signal.aborted) return;
           let value: Record<string, unknown>;
           try { value = JSON.parse(line); } catch { return; }
           if (!value || typeof value !== "object" || value.runId !== request.runId) return;

@@ -35,47 +35,46 @@ const NO_BUDGET_MARGIN_MS = 60_000;
 
 const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");
 
-function hostOf(origin: string): string | null {
-  try { return new URL(origin).hostname.toLowerCase(); } catch { return null; }
-}
-
 function cookieMatches(cookieDomain: string, host: string): boolean {
   const domain = cookieDomain.toLowerCase();
   const bare = domain.startsWith(".") ? domain.slice(1) : domain;
-  if (bare === host) return true;
-  return domain.startsWith(".") && isIP(host.replace(/^\[|\]$/g, "")) === 0 && bare.includes(".") && host.endsWith(`.${bare}`);
+  if (domain === host) return true;
+  return domain.startsWith(".") && isIP(host.replace(/^\[|\]$/g, "")) === 0 && bare.includes(".") && (bare === host || host.endsWith(`.${bare}`));
 }
 
 const fitsContract = (session: RecoverySession): boolean => RecoverySessionSchema.safeParse(session).success;
 
 /** The session for the target host only, within `maxBytes`: all cookies first, then localStorage smallest first. Anything the contract rejects is dropped. */
-export function filterSession(state: StorageStateLike, targetHost: string, maxBytes = MAX_SESSION_BYTES): { session: RecoverySession; truncated: boolean; cookieCount: number } {
-  const host = targetHost.toLowerCase();
-  const matched = state.cookies.filter((c) => cookieMatches(c.domain, host));
-  const origin = state.origins.find((o) => hostOf(o.origin) === host);
+export function filterSession(
+  state: StorageStateLike, targetUrl: string, maxBytes = MAX_SESSION_BYTES, carriesCredential: (text: string) => boolean = () => false,
+): { session: RecoverySession; truncated: boolean; cookieCount: number } {
+  const target = new URL(targetUrl);
+  const matched = state.cookies.filter((c) => cookieMatches(c.domain, target.hostname));
+  const origin = state.origins.find((o) => o.origin.toLowerCase() === target.origin);
   const entries = origin ? [...origin.localStorage].sort((a, b) => bytes(a) - bytes(b)) : [];
 
   let truncated = false;
   const cookies: Cookie[] = [];
+  let cookieCapacityReached = false;
   for (const cookie of matched) {
-    if (!fitsContract({ cookies: [cookie], origins: [] })) { truncated = true; continue; }
-    if (cookies.length >= MAX_COOKIES || bytes({ cookies: [...cookies, cookie], origins: [] }) > maxBytes) { truncated = true; break; }
+    if (Object.values(cookie).some((field) => typeof field === "string" && (!field.isWellFormed() || carriesCredential(field))) ||
+        !fitsContract({ cookies: [cookie], origins: [] })) { truncated = true; continue; }
+    if (cookies.length >= MAX_COOKIES || bytes({ cookies: [...cookies, cookie], origins: [] }) > maxBytes) {
+      truncated = true;
+      cookieCapacityReached = true;
+      break;
+    }
     cookies.push(cookie);
   }
 
   const kept: { name: string; value: string }[] = [];
-  if (origin && entries.length > 0) {
-    if (truncated) {
-      truncated = true;
-    } else {
-      for (const entry of entries) {
-        const candidate: RecoverySession = { cookies, origins: [{ origin: origin.origin, localStorage: [...kept, entry] }] };
-        // The job service rejects malformed Unicode.
-        const wellFormed = entry.name.isWellFormed() && entry.value.isWellFormed();
-        if (!wellFormed || !fitsContract({ cookies: [], origins: [{ origin: origin.origin, localStorage: [entry] }] })) { truncated = true; continue; }
-        if (bytes(candidate) > maxBytes) { truncated = true; break; }
-        kept.push(entry);
-      }
+  if (origin && !cookieCapacityReached) {
+    for (const entry of entries) {
+      const candidate: RecoverySession = { cookies, origins: [{ origin: origin.origin, localStorage: [...kept, entry] }] };
+      const permitted = [entry.name, entry.value].every((text) => text.isWellFormed() && !carriesCredential(text));
+      if (!permitted || !fitsContract({ cookies: [], origins: [{ origin: origin.origin, localStorage: [entry] }] })) { truncated = true; continue; }
+      if (bytes(candidate) > maxBytes) { truncated = true; break; }
+      kept.push(entry);
     }
   }
   const session: RecoverySession = { cookies, origins: origin && kept.length > 0 ? [{ origin: origin.origin, localStorage: kept }] : [] };
@@ -91,7 +90,7 @@ export const recoveryJobLine = (input: RecoveryScoutInput): string => `${JSON.st
  * session's localStorage. Cookies go last, after the last of the values.
  */
 export function fitRecoveryRequest(
-  request: Omit<RecoveryScoutInput, "session">, state: StorageStateLike, targetHost: string,
+  request: Omit<RecoveryScoutInput, "session">, state: StorageStateLike, carriesCredential?: (text: string) => boolean,
 ): { input: RecoveryScoutInput; sessionTruncated: boolean } {
   const done = [...request.done];
   const remaining = [...request.remaining];
@@ -99,7 +98,7 @@ export function fitRecoveryRequest(
   const withSession = (session: RecoverySession): RecoveryScoutInput => ({ ...request, session, done, remaining, values });
   const left = (session: RecoverySession): number => MAX_RECOVERY_REQUEST_BYTES - Buffer.byteLength(recoveryJobLine(withSession(session)), "utf8");
 
-  const full = filterSession(state, targetHost);
+  const full = filterSession(state, request.startUrl, MAX_SESSION_BYTES, carriesCredential);
   while (left(full.session) < 0 && done.length > 0) done.shift();
   while (left(full.session) < 0) {
     const furthest = remaining.findLastIndex((step) => !step.destructive);
@@ -110,11 +109,12 @@ export function fitRecoveryRequest(
 
   while (left({ ...full.session, origins: [] }) < 0 && values.length > 0) values.pop();
   const none: RecoverySession = { cookies: [], origins: [] };
-  const cut = filterSession(state, targetHost, Math.min(MAX_SESSION_BYTES, left(none) + bytes(none)));
+  const cut = filterSession(state, request.startUrl, Math.min(MAX_SESSION_BYTES, left(none) + bytes(none)), carriesCredential);
   return { input: withSession(cut.session), sessionTruncated: cut.truncated };
 }
 
 const PASSWORD_LIKE = /pass(?:word|code|phrase)?|\bpin\b|\botp\b|one[- ]time|security code|cvv|cvc/i;
+export const isPasswordLike = (text: string): boolean => PASSWORD_LIKE.test(text.replaceAll("_", " "));
 const norm = (text: string): string => text.trim().toLowerCase();
 
 /** The non-secret fills on the golden path that may cross to the scout; at most 30. A key any secret fill used never crosses. */
@@ -127,7 +127,7 @@ export function scoutValues(
   const values: RecoveryScoutInput["values"] = [];
   for (const fill of fills) {
     if (fill.source === "secret" || secrets.has(norm(fill.key))) continue;
-    if (PASSWORD_LIKE.test(fill.field) || PASSWORD_LIKE.test(fill.key)) continue;
+    if (isPasswordLike(fill.field) || isPasswordLike(fill.key)) continue;
     if (!fill.key.isWellFormed() || !fill.value.isWellFormed()) continue;
     if (fill.key.length > 80 || fill.field.length > 160 || fill.value.length > 500) continue;
     if (seen.has(fill.key)) continue;
@@ -154,7 +154,7 @@ function maskValues(text: string, values: RecoveryScoutInput["values"]): string 
     if (value.length === 0) continue;
     const body = escapeRegExp(value);
     const pattern = value.length < 4 ? new RegExp(`(?<![\\w])${body}(?![\\w])`, "g") : new RegExp(body, "g");
-    out = out.replace(pattern, `the value for ${key}`);
+    out = out.replace(pattern, () => `the value for ${key}`);
   }
   return out;
 }

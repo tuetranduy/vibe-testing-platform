@@ -3413,6 +3413,34 @@ describe("recovery scout", () => {
     expect(outcome.facts.map((f) => f.key)).toContain("cartCount");
   });
 
+  it("asks the user when the scout-guided replanner fails with a provider error", async () => {
+    const { deps } = scoutDeps();
+    const { events } = await run({
+      deps,
+      replanner: { async replan(input) {
+        if (input.guidance) throw new ModelProviderError("Scout replan provider failed");
+        return { steps: null, reason: "model_failed" };
+      } },
+      assistance: { async ask() { return { kind: "stop" }; } },
+    });
+    expect(types(events, ["recovery.", "assistance.requested"])).toEqual(["recovery.started", "recovery.completed", "assistance.requested"]);
+  });
+
+  it("drops session entries carrying known run credentials", async () => {
+    const credential = "my-session-test-credential";
+    const session = lost();
+    Object.assign(session.page, { context: () => ({ storageState: async () => ({
+      cookies: [],
+      origins: [{ origin: "https://shop.test", localStorage: [
+        { name: "profile", value: JSON.stringify({ password: credential }) }, { name: "cart", value: "[]" },
+      ] }],
+    }) }) });
+    const { deps, inputs } = scoutDeps();
+    const { events } = await run({ deps, session, ctxOptions: { secrets: { password: credential } } });
+    expect(inputs[0]?.session.origins[0]?.localStorage).toEqual([{ name: "cart", value: "[]" }]);
+    expect(events.find((e) => e.type === "recovery.completed")?.payload).toMatchObject({ sessionTruncated: true });
+  });
+
   it("a scout-guided replan does not use up MAX_REPLANS", async () => {
     const { deps } = scoutDeps();
     // The guided plan fails again; with MAX_REPLANS unspent, the automatic replan still runs before the scout is out.
@@ -3808,6 +3836,19 @@ describe("recovery scout", () => {
       expect(JSON.stringify(inputs[0])).not.toContain("me@shop.test");
     });
 
+    it("a provider error from the extra scout field read leaves the original fill running", async () => {
+      const { recorder } = readable();
+      recorder.describeField = async () => { throw new ModelProviderError("Extra field read failed"); };
+      const { deps, inputs } = scoutDeps();
+      const { outcome } = await run({
+        deps, recorder, session: stuck(),
+        plan: stepsWith(step("fill", "Type the email", { inputRef: { source: "testData", key: "email" } })),
+        ctxOptions: { testData: { email: "me@shop.test" } },
+      });
+      expect(outcome.steps).toContainEqual(expect.objectContaining({ kind: "fill", outcome: "SUCCESS" }));
+      expect(inputs[0]?.values).toEqual([]);
+    });
+
     it("reads the field type before typing, and not at all without a scout (R13)", async () => {
       const calls: string[] = [];
       const { recorder } = readable();
@@ -4054,7 +4095,8 @@ describe("recovery scout", () => {
       { value: "test", facts: PASSWORD, other: "test@shop.test", text: "See the latest offers", goal: "See the latest offers" },
       { value: "Anna", facts: LABEL, other: "Anna Smith", text: "Greet Annabel, not Anna", goal: "Greet Annabel, not [REDACTED]" },
       { value: "hunter2", facts: PASSWORD, other: "my-hunter2", text: "Type hunter2.", goal: "Type [REDACTED]." },
-      { value: "hunter2-value", facts: PASSWORD, other: "plain", text: "Type hunter2-values, hunter2-value", goal: "Type hunter2-values, [REDACTED]" },
+      { value: "oath-code-2387", facts: { ...PASSWORD, type: "text", autocomplete: "one-time-code" }, other: "plain", text: "Type oath-code-2387.", goal: "Type [REDACTED]." },
+      { value: "hunter2-value", facts: PASSWORD, other: "plain", text: "Type hunter2-values, hunter2-value", goal: "Type [REDACTED]s, [REDACTED]" },
       { value: "\u0410\u043d\u043d\u0430", facts: LABEL, other: "plain", text: "\u0410\u043d\u043d\u0430\u0431\u0435\u043b\u044c \u0410\u043d\u043d\u0430", goal: "\u0410\u043d\u043d\u0430\u0431\u0435\u043b\u044c [REDACTED]" },
       // Korean, Japanese and Chinese put no space between a value and the words around it.
       { value: "hunter2", facts: PASSWORD, other: "plain", text: "hunter2\ub97c \uc785\ub825, \u5bc6\u7801hunter2\u7136\u540e, hunter2\u3092", goal: "[REDACTED]\ub97c \uc785\ub825, \u5bc6\u7801[REDACTED]\u7136\u540e, [REDACTED]\u3092" },
@@ -4084,7 +4126,8 @@ describe("recovery scout", () => {
       { name: "a saved secret, as a query value", value: "tokval-12345", source: "secret" as const, address: "?tok=tokval-12345", skips: true },
       { name: "a saved secret inside a query value", value: "tokval-12345", source: "secret" as const, address: "?next=a:tokval-12345", skips: true },
       { name: "a short saved secret, as a path segment", value: "tok", source: "secret" as const, address: "/in/tok", skips: true },
-      { name: "a short saved secret inside another word", value: "tok", source: "secret" as const, address: "/tokyo?q=stoke", skips: false },
+      { name: "a short saved secret inside another word", value: "tok", source: "secret" as const, address: "/tokyo?q=stoke", skips: true },
+      { name: "a saved secret in a query name", value: "tokval-12345", source: "secret" as const, address: "?tokval-12345=1", skips: true },
       { name: "a malformed path", value: "hunter22", facts: PASSWORD, address: "/in/%E0%A4%A/hunter22", skips: true },
       { name: "a value typed into a text input", value: "me@shop.test", address: "?email=me%40shop.test", skips: false },
     ])("$name in the page address: skips the scout $skips", async ({ value, facts, source, address, skips }) => {
