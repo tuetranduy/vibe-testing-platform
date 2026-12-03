@@ -9,7 +9,8 @@ import { HttpUrlSchema } from "./common";
 const version = z.literal("recovery.v1");
 const runId = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
 
-/** The whole job request must fit the 16 KB transport limit; the session gets at most 12 KB of it. */
+/** The whole job request, as sent, must fit the transport limit (protocol.py MAX_STDIN_BYTES); the session gets at most 12 KB of it. */
+export const MAX_RECOVERY_REQUEST_BYTES = 16 * 1024;
 export const MAX_SESSION_BYTES = 12 * 1024;
 export const MAX_SCOUTS_PER_RUN = 2;
 export const DEFAULT_RECOVERY_SECONDS = 180;

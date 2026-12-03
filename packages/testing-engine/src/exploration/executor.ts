@@ -35,7 +35,7 @@ import {
 } from "@platform/contracts";
 import { DiscoveryPortError } from "../discovery/port";
 import { DISCOVERY_RESULT_GRACE_S } from "../discovery/run-job";
-import { filterSession, renderRoute, scoutSkipReason, scoutValues, usableRoute, type RecoveryScoutPort } from "./recovery-scout";
+import { fitRecoveryRequest, renderRoute, scoutSkipReason, scoutValues, usableRoute, type RecoveryScoutPort } from "./recovery-scout";
 import { assertActionAllowed, type ActionPolicy } from "@platform/security";
 import {
   ExplorerSessionClosedError,
@@ -1199,7 +1199,6 @@ class ExplorationRun {
       this.rethrowCancelOrBudget(err);
       return null;
     }
-    const filtered = filterSession(storage, state.targetHost);
     const fills = this.scoutFills(planned.slice(0, at));
     const secretKeys = [...this.secretKeys()];
     const values = scoutValues(fills.fills, [...this.ctx.secrets.names, ...secretKeys]);
@@ -1207,13 +1206,12 @@ class ExplorationRun {
     const goal = limit(`${scenario.title}. ${this.input.requirement.originalText}`, 1000).replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
     // The job's own budget ends before the allowance does, so its typed timeout or partial reply arrives in time.
     const timeoutSeconds = Math.min(MAX_DISCOVERY_SECONDS, Math.max(10, Math.floor(deps.allowanceSeconds - DISCOVERY_RESULT_GRACE_S)));
-    const input: RecoveryScoutInput = {
+    const { input, sessionTruncated } = fitRecoveryRequest({
       schemaVersion: "recovery.v1",
       // Each scout is its own job (the job service keys jobs by this id), within the contract's 128 characters.
       runId: `${this.ctx.runId.slice(0, 125)}-r${this.runScouts + 1}`,
       startUrl,
       ...(deps.live ? { live: true as const } : {}),
-      session: filtered.session,
       goal,
       done: planned.slice(0, at).slice(-30).map((s) => limit(s.description, 300)),
       failed: { description: limit(failed.description, 300), error: limit(reason, 500) },
@@ -1221,7 +1219,7 @@ class ExplorationRun {
       values,
       ...(model.value ? { model: model.value } : {}),
       timeoutSeconds,
-    };
+    }, storage, state.targetHost);
 
     this.scouted.add(scenario.id);
     this.runScouts++;
@@ -1262,7 +1260,7 @@ class ExplorationRun {
         ...event, outcome: route.outcome, stepCount: route.steps.length,
         ...(route.reason ? { reason: route.reason } : {}),
         ...(result.statistics ? { statistics: result.statistics } : {}),
-        ...(filtered.truncated ? { sessionTruncated: true as const } : {}),
+        ...(sessionTruncated ? { sessionTruncated: true as const } : {}),
       },
     });
     const usable = usableRoute(result);

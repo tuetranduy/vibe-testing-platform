@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import {
+  MAX_RECOVERY_REQUEST_BYTES,
   MAX_SCOUTS_PER_RUN,
   MAX_SESSION_BYTES,
   RecoverySessionSchema,
@@ -46,8 +47,8 @@ function cookieMatches(cookieDomain: string, host: string): boolean {
 
 const fitsContract = (session: RecoverySession): boolean => RecoverySessionSchema.safeParse(session).success;
 
-/** The session for the target host only, within `MAX_SESSION_BYTES`: all cookies first, then localStorage smallest first. Anything the contract rejects is dropped. */
-export function filterSession(state: StorageStateLike, targetHost: string): { session: RecoverySession; truncated: boolean; cookieCount: number } {
+/** The session for the target host only, within `maxBytes`: all cookies first, then localStorage smallest first. Anything the contract rejects is dropped. */
+export function filterSession(state: StorageStateLike, targetHost: string, maxBytes = MAX_SESSION_BYTES): { session: RecoverySession; truncated: boolean; cookieCount: number } {
   const host = targetHost.toLowerCase();
   const matched = state.cookies.filter((c) => cookieMatches(c.domain, host));
   const origin = state.origins.find((o) => hostOf(o.origin) === host);
@@ -57,7 +58,7 @@ export function filterSession(state: StorageStateLike, targetHost: string): { se
   const cookies: Cookie[] = [];
   for (const cookie of matched) {
     if (!fitsContract({ cookies: [cookie], origins: [] })) { truncated = true; continue; }
-    if (cookies.length >= MAX_COOKIES || bytes({ cookies: [...cookies, cookie], origins: [] }) > MAX_SESSION_BYTES) { truncated = true; break; }
+    if (cookies.length >= MAX_COOKIES || bytes({ cookies: [...cookies, cookie], origins: [] }) > maxBytes) { truncated = true; break; }
     cookies.push(cookie);
   }
 
@@ -69,13 +70,45 @@ export function filterSession(state: StorageStateLike, targetHost: string): { se
       for (const entry of entries) {
         const candidate: RecoverySession = { cookies, origins: [{ origin: origin.origin, localStorage: [...kept, entry] }] };
         if (!fitsContract({ cookies: [], origins: [{ origin: origin.origin, localStorage: [entry] }] })) { truncated = true; continue; }
-        if (bytes(candidate) > MAX_SESSION_BYTES) { truncated = true; break; }
+        if (bytes(candidate) > maxBytes) { truncated = true; break; }
         kept.push(entry);
       }
     }
   }
   const session: RecoverySession = { cookies, origins: origin && kept.length > 0 ? [{ origin: origin.origin, localStorage: kept }] : [] };
   return { session, truncated, cookieCount: cookies.length };
+}
+
+/** The request as the launcher reads it. The job service gets the same JSON without `kind` and the newline. */
+export const recoveryJobLine = (input: RecoveryScoutInput): string => `${JSON.stringify({ kind: "recovery", ...input })}\n`;
+
+/**
+ * The request with the target host's session, within `MAX_RECOVERY_REQUEST_BYTES`. What does not fit goes in this order: the
+ * oldest done steps, the furthest remaining steps (never a destructive one: the scout must know what not to do), and the
+ * session's localStorage. Cookies go last, after the last of the values.
+ */
+export function fitRecoveryRequest(
+  request: Omit<RecoveryScoutInput, "session">, state: StorageStateLike, targetHost: string,
+): { input: RecoveryScoutInput; sessionTruncated: boolean } {
+  const done = [...request.done];
+  const remaining = [...request.remaining];
+  const values = [...request.values];
+  const withSession = (session: RecoverySession): RecoveryScoutInput => ({ ...request, session, done, remaining, values });
+  const left = (session: RecoverySession): number => MAX_RECOVERY_REQUEST_BYTES - Buffer.byteLength(recoveryJobLine(withSession(session)), "utf8");
+
+  const full = filterSession(state, targetHost);
+  while (left(full.session) < 0 && done.length > 0) done.shift();
+  while (left(full.session) < 0) {
+    const furthest = remaining.findLastIndex((step) => !step.destructive);
+    if (furthest < 0) break;
+    remaining.splice(furthest, 1);
+  }
+  if (left(full.session) >= 0) return { input: withSession(full.session), sessionTruncated: full.truncated };
+
+  while (left({ ...full.session, origins: [] }) < 0 && values.length > 0) values.pop();
+  const none: RecoverySession = { cookies: [], origins: [] };
+  const cut = filterSession(state, targetHost, Math.min(MAX_SESSION_BYTES, left(none) + bytes(none)));
+  return { input: withSession(cut.session), sessionTruncated: cut.truncated };
 }
 
 const PASSWORD_LIKE = /pass(?:word|code|phrase)?|\bpin\b|\botp\b|one[- ]time|security code|cvv|cvc/i;

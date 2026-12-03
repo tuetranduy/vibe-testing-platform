@@ -3,7 +3,7 @@ import { createAssistancePort, assistanceTimeoutMs } from "./assistance";
 import os from "node:os";
 import path from "node:path";
 import { discoveryAdmission, type DiscoveryEnv, type Env } from "@platform/config";
-import { DEFAULT_RECOVERY_SECONDS, type DiscoveryModel, type DiscoveryOutcomeReason, type DiscoveryOutcomeStatus, type LlmChoice, type StoredTestRunRequest } from "@platform/contracts";
+import { DEFAULT_RECOVERY_SECONDS, DiscoveryLiveUrlSchema, type DiscoveryModel, type DiscoveryOutcomeReason, type DiscoveryOutcomeStatus, type LlmChoice, type StoredTestRunRequest } from "@platform/contracts";
 import { FindingRepository, type Database } from "@platform/db";
 import type { ArtifactStorage } from "@platform/storage";
 import { admitDiscoveryRun, discoveryEnabled, recoveryEnabled, refundDiscoveryAttempt, reserveDiscoveryAttempt } from "@platform/event-bus";
@@ -153,20 +153,22 @@ export function createDiscoveryDeps(
 }
 
 /**
- * The recovery scout's wiring: null unless BROWSER_USE_RECOVERY is on and this worker has a transport. The tenant's flag
- * (`enabled`) holds for every run, verified sites included; quota and broker slots are the ones discovery uses.
+ * The recovery scout's wiring: null unless BROWSER_USE_RECOVERY is on. Throws when it is on without a transport, which stops
+ * the worker at start-up. The tenant's flag (`enabled`) holds for every run, verified sites included; quota and broker
+ * slots are the ones discovery uses.
  */
 export function createRecoveryScout(
   config: EngineConfig,
   deps: Pick<EngineDeps, "discoveryRollout" | "logger" | "metrics" | "discoveryModel">,
 ): (ctx: StageContext) => RecoveryScoutDeps | null {
   const { metrics, discoveryRollout: redis } = deps;
-  const client = config.BROWSER_USE_RECOVERY !== "on" ? undefined : createBrowserUseClient(config, deps.logger, {
+  if (config.BROWSER_USE_RECOVERY !== "on") return () => null;
+  const client = createBrowserUseClient(config, deps.logger, {
     onCleanupError: () => metrics?.recoveryCleanupErrors.inc(),
     // A scout's job id is its run's id plus `-r1` or `-r2`; the admin run log keeps only lines that name the run itself.
     runIdOf: (jobId) => (typeof jobId === "string" ? jobId.replace(/-r\d+$/, "") : jobId),
   });
-  if (!client) return () => null;
+  if (!client) throw new Error("BROWSER_USE_RECOVERY=on needs BROWSER_USE_DISCOVERY_LAUNCHER or BROWSER_USE_DISCOVERY_SERVICE_URL");
   const allowanceSeconds = config.BROWSER_USE_RECOVERY_SECONDS ?? DEFAULT_RECOVERY_SECONDS;
   const liveSites = config.BROWSER_USE_DISCOVERY_VERIFIED_SITES === "on" && config.BROWSER_USE_DISCOVERY_LIVE_INTERACTION === "on";
   const fixtureOrigin = config.BROWSER_USE_DISCOVERY_FIXTURE_URL && new URL(config.BROWSER_USE_DISCOVERY_FIXTURE_URL).origin;
@@ -185,7 +187,7 @@ export function createRecoveryScout(
 
   return (ctx) => {
     const target = new URL(ctx.request.targetUrl);
-    const live = liveSites && target.protocol === "https:";
+    const live = liveSites && publicSite(target);
     const port: RecoveryScoutPort = {
       async scout(input, context) {
         metrics?.recoveryActiveJobs.inc();
@@ -214,6 +216,10 @@ export function createRecoveryScout(
     };
   };
 }
+
+/** A site the broker works on: public, HTTPS, default port. The stuck page has its own path and query, so only the origin counts. */
+const publicSite = (target: URL): boolean =>
+  DiscoveryLiveUrlSchema.safeParse(`${target.origin}/`).success && !/\.(local|internal|localhost)$/.test(target.hostname);
 
 /** The metric labels of a scout that returned no result, as discovery's outcomes name them. */
 function scoutFailure(error: unknown, cancelled: boolean, timedOut: boolean): { status: DiscoveryOutcomeStatus; reason: DiscoveryOutcomeReason } {

@@ -5,6 +5,7 @@ import {
   BrowserProviderError,
   CancelledError,
   ExplorationStepSchema,
+  MAX_RECOVERY_REQUEST_BYTES,
   RecoveryScoutInputSchema,
   ModelProviderError,
   StorageError,
@@ -44,6 +45,7 @@ import { SIGN_IN_STATE_SCRIPT } from "./sign-in-prompt";
 import { SITE_ERROR_SCRIPT } from "./site-error";
 import type { ReplanInput, Replanner } from "./replanner";
 import type { RecoveryScoutDeps } from "./executor";
+import { recoveryJobLine } from "./recovery-scout";
 import { DiscoveryPortError } from "../discovery/port";
 import type { WayThere, WayThereRequest } from "./way-there";
 
@@ -3467,6 +3469,32 @@ describe("recovery scout", () => {
     const long = scoutDeps(); // scoutDeps parses every input against the contract
     await run({ deps: long.deps, plan: two, onCtx: (c) => { c.ctx.runId = `run_${"x".repeat(124)}`; } });
     expect(new Set(long.inputs.map((i) => i.runId)).size).toBe(2);
+  });
+
+  it("a large session and long steps still give a valid request within the limit, with the cookies and sessionTruncated", async () => {
+    const session = lost();
+    const cookies = [{ name: "sid", value: "mine", domain: "shop.test", path: "/", expires: -1, httpOnly: true, secure: true, sameSite: "Lax" }];
+    const localStorage = Array.from({ length: 20 }, (_, i) => ({ name: `k${i}`, value: "x".repeat(900) }));
+    Object.assign(session.page, { context: () => ({ storageState: async () => ({ cookies, origins: [{ origin: "https://shop.test", localStorage }] }) }) });
+    const { deps, inputs } = scoutDeps();
+    const later = Array.from({ length: 15 }, (_, i) => step("click", `Open section ${i} ${"é".repeat(200)}`));
+    const requirement = { ...requirementWith([cartFact]), originalText: "é".repeat(2000) };
+    const { events } = await run({ deps, session, requirement, plan: planOf(step("navigate", "Open"), step("click", grills), ...later) });
+    expect(inputs).toHaveLength(1);
+    expect(Buffer.byteLength(recoveryJobLine(inputs[0]!), "utf8")).toBeLessThanOrEqual(MAX_RECOVERY_REQUEST_BYTES);
+    expect(inputs[0]!.session.cookies).toEqual(cookies);
+    expect(events.find((e) => e.type === "recovery.completed")?.payload).toMatchObject({ sessionTruncated: true });
+  });
+
+  it("an unsupported target uses no quota and sends no session", async () => {
+    const session = lost();
+    let read = 0;
+    Object.assign(session.page, { context: () => ({ storageState: async () => { read++; return { cookies: [], origins: [] }; } }) });
+    let asked = 0;
+    const { deps, inputs } = scoutDeps({ live: false, reachable: false, quotaOk: async () => { asked++; return true; } });
+    const { events } = await run({ deps, session });
+    expect(events.find((e) => e.type === "recovery.skipped")?.payload).toMatchObject({ reason: "unsupported_target" });
+    expect([asked, read, inputs.length]).toEqual([0, 0, 0]);
   });
 
   it("one scout per scenario, two per run", async () => {

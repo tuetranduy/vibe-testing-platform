@@ -2,13 +2,11 @@ import { execFile } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { DiscoveryInputSchema, DiscoveryResultSchema, RecoveryResultSchema, RecoveryScoutInputSchema } from "@platform/contracts";
-import { DiscoveryPortError, type AutonomousDiscoveryPort, type RecoveryScoutPort } from "@platform/testing-engine";
+import { DiscoveryInputSchema, DiscoveryResultSchema, MAX_RECOVERY_REQUEST_BYTES, RecoveryResultSchema, RecoveryScoutInputSchema } from "@platform/contracts";
+import { DiscoveryPortError, recoveryJobLine, type AutonomousDiscoveryPort, type RecoveryScoutPort } from "@platform/testing-engine";
 import { z } from "zod";
 
 const MAX_OUTPUT_BYTES = 256 * 1024;
-/** The job service's and the launcher's limit for one request (protocol.py MAX_STDIN_BYTES). */
-const MAX_REQUEST_BYTES = 16 * 1024;
 const BROKER_COOLDOWN_MS = 15_000;
 const AgentStepsSchema = z.number().int().nonnegative();
 
@@ -26,15 +24,15 @@ const DISCOVERY = {
 } satisfies JobKind<z.infer<typeof DiscoveryInputSchema>, z.infer<typeof DiscoveryResultSchema>>;
 const RECOVERY = {
   path: "/internal/v1/recoveries", input: RecoveryScoutInputSchema, result: RecoveryResultSchema,
-  stdin: (request) => JSON.stringify({ kind: "recovery", ...request }) + "\n",
+  stdin: recoveryJobLine,
 } satisfies JobKind<z.infer<typeof RecoveryScoutInputSchema>, z.infer<typeof RecoveryResultSchema>>;
 
 type JobContext = Parameters<AutonomousDiscoveryPort["discover"]>[1];
 
-/** Refused here, before it is sent: a recovery request's session and steps can add up to more than the limit. */
+/** The executor fits its requests to the limit; one over it anyway is refused here, before it is sent. */
 function recoveryRequest(input: unknown) {
   const request = RecoveryScoutInputSchema.parse(input);
-  if (Buffer.byteLength(RECOVERY.stdin(request), "utf8") > MAX_REQUEST_BYTES) {
+  if (Buffer.byteLength(recoveryJobLine(request), "utf8") > MAX_RECOVERY_REQUEST_BYTES) {
     throw new DiscoveryPortError("unavailable", "The recovery request exceeds the 16 KB job limit");
   }
   return request;

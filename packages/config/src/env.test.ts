@@ -83,15 +83,12 @@ describe("loadEnv", () => {
       TARGET_PRIVATE_ALLOWLIST: "browser-use-fixture:4599" })).toThrow(/TARGET_PRIVATE_ALLOWLIST/);
   });
 
-  it("BROWSER_USE_RECOVERY=on without a transport is a config error; off by default, with 180 seconds per scout", () => {
-    const service = { BROWSER_USE_DISCOVERY_SERVICE_URL: "http://127.0.0.1:4600", BROWSER_USE_DISCOVERY_SERVICE_TOKEN: "x".repeat(32) };
-    const fixture = { BROWSER_USE_DISCOVERY_FIXTURE_URL: "http://localhost:4178/" };
+  it("BROWSER_USE_RECOVERY is off by default and needs no transport here (the API has none; the worker checks its own)", () => {
     expect(loadEnv(validEnv)).toMatchObject({ BROWSER_USE_RECOVERY_SECONDS: 180 });
     expect(loadEnv({ ...validEnv, BROWSER_USE_RECOVERY: "" }).BROWSER_USE_RECOVERY).toBeUndefined();
     expect(loadEnv({ ...validEnv, BROWSER_USE_RECOVERY: "off" }).BROWSER_USE_RECOVERY).toBe("off");
-    expect(() => loadEnv({ ...validEnv, ...fixture, BROWSER_USE_RECOVERY: "on" })).toThrow(/BROWSER_USE_RECOVERY/);
-    expect(loadEnv({ ...validEnv, ...fixture, ...service, BROWSER_USE_RECOVERY: "on" }).BROWSER_USE_RECOVERY).toBe("on");
-    expect(loadEnv({ ...validEnv, ...fixture, BROWSER_USE_DISCOVERY_LAUNCHER: "/opt/launcher", BROWSER_USE_RECOVERY: "on" }).BROWSER_USE_RECOVERY).toBe("on");
+    expect(loadEnv({ ...validEnv, BROWSER_USE_RECOVERY: "on" }).BROWSER_USE_RECOVERY).toBe("on");
+    expect(() => loadEnv({ ...validEnv, BROWSER_USE_RECOVERY: "yes" })).toThrow(/BROWSER_USE_RECOVERY/);
     for (const seconds of ["9", "361"]) {
       expect(() => loadEnv({ ...validEnv, BROWSER_USE_RECOVERY_SECONDS: seconds })).toThrow(/BROWSER_USE_RECOVERY_SECONDS/);
     }

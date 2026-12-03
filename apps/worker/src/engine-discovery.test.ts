@@ -163,13 +163,20 @@ describe("the worker's recovery scout wiring", () => {
     expect(wire({ ...config, BROWSER_USE_RECOVERY_SECONDS: 60 })(context())?.allowanceSeconds).toBe(60);
     expect(wire({ ...config, BROWSER_USE_RECOVERY: "off" })(context())).toBeNull();
     expect(wire({ ...config, BROWSER_USE_RECOVERY: undefined })(context())).toBeNull();
-    expect(wire({ ...config, BROWSER_USE_DISCOVERY_SERVICE_URL: undefined, BROWSER_USE_DISCOVERY_SERVICE_TOKEN: undefined })(context())).toBeNull();
     // The engines hand it to the explore stage.
     for (const [cfg, wired] of [[config, true], [{ ...config, BROWSER_USE_RECOVERY: "off" as const }, false]] as const) {
       createEngines(cfg, { db: {} as never, storage: {} as never, logger });
       const { exploration } = vi.mocked(createRealStages).mock.lastCall![0] as { exploration: { recoveryScout(ctx: StageContext): unknown } };
       expect(exploration.recoveryScout(context()) !== null).toBe(wired);
     }
+  });
+
+  it("BROWSER_USE_RECOVERY=on without a transport stops the worker at start-up", () => {
+    const none = { ...config, BROWSER_USE_DISCOVERY_SERVICE_URL: undefined, BROWSER_USE_DISCOVERY_SERVICE_TOKEN: undefined };
+    const start = (cfg: EngineConfig) => () => createEngines(cfg, { db: {} as never, storage: {} as never, logger });
+    expect(start(none)).toThrow(/BROWSER_USE_RECOVERY=on needs BROWSER_USE_DISCOVERY_LAUNCHER or BROWSER_USE_DISCOVERY_SERVICE_URL/);
+    expect(start({ ...none, BROWSER_USE_RECOVERY: "off" })).not.toThrow();
+    expect(start({ ...none, BROWSER_USE_DISCOVERY_LAUNCHER: "/opt/launcher" })).not.toThrow();
   });
 
   it("quotaOk shares the tenant hourly counter with discovery", async () => {
@@ -210,6 +217,10 @@ describe("the worker's recovery scout wiring", () => {
     expect(of(live, "http://shop.example.com/")).toEqual(no);
     expect(of(live, `${fixtureUrl}catalog`)).toEqual({ live: false, reachable: true });
     expect(of({}, "http://127.0.0.1:4600/")).toEqual(no);
+    // Only public sites on the default port (spec 4.1): anything else is skipped as unsupported_target.
+    for (const url of ["https://shop.example.com:8443/", "https://10.0.0.5/", "https://[::1]/", "https://localhost/", "https://staging/", "https://shop.internal/", "https://shop.local/"]) {
+      expect(of(live, url), url).toEqual(no);
+    }
   });
 
   it("model() is the run's own model, or null for the job service's", async () => {

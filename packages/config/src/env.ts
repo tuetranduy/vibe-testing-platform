@@ -168,7 +168,10 @@ const EnvSchema = z
     BROWSER_USE_DISCOVERY_PRODUCTION: emptyAsUnset(z.literal("fixture-pilot")),
     /** The broker's total job slots, shared fairly across tenants and worker replicas (worker). */
     BROWSER_USE_DISCOVERY_CAPACITY: intWithDefault(1, 1, 16),
-    /** The recovery scout (worker): Browser Use looks for a way past a stuck step, for tenants whose own flag is on. */
+    /**
+     * The recovery scout: Browser Use looks for a way past a stuck step, for tenants whose own flag is on.
+     * The API reads it too but has no transport, so the worker checks for one at start-up (createRecoveryScout).
+     */
     BROWSER_USE_RECOVERY: emptyAsUnset(z.enum(["on", "off"])),
     /** The most one scout may take. */
     BROWSER_USE_RECOVERY_SECONDS: intWithDefault(DEFAULT_RECOVERY_SECONDS, 10, MAX_DISCOVERY_SECONDS),
@@ -251,9 +254,6 @@ const EnvSchema = z
         path: ["BROWSER_USE_DISCOVERY_FIXTURE_URL"],
         message: "a discovery transport needs the disposable fixture URL it may explore",
       });
-    }
-    if (env.BROWSER_USE_RECOVERY === "on" && !discoveryTransport) {
-      ctx.addIssue({ code: "custom", path: ["BROWSER_USE_RECOVERY"], message: "the recovery scout needs BROWSER_USE_DISCOVERY_LAUNCHER or BROWSER_USE_DISCOVERY_SERVICE_URL" });
     }
     if (env.BROWSER_USE_DISCOVERY_LAUNCHER && env.BROWSER_USE_DISCOVERY_SERVICE_URL) {
       ctx.addIssue({ code: "custom", path: ["BROWSER_USE_DISCOVERY_SERVICE_URL"], message: "configure one discovery transport" });

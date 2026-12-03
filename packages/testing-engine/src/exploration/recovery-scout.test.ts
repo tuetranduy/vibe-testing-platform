@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { MAX_SESSION_BYTES, RecoverySessionSchema, type PlannedStep, type RecoveryResult, type RecoveryRoute } from "@platform/contracts";
-import { filterSession, renderRoute, scoutSkipReason, scoutValues, usableRoute } from "./recovery-scout";
+import { MAX_RECOVERY_REQUEST_BYTES, MAX_SESSION_BYTES, RecoveryScoutInputSchema, RecoverySessionSchema, type PlannedStep, type RecoveryResult, type RecoveryRoute, type RecoveryScoutInput } from "@platform/contracts";
+import { filterSession, fitRecoveryRequest, recoveryJobLine, renderRoute, scoutSkipReason, scoutValues, usableRoute } from "./recovery-scout";
 
 const cookie = (domain: string, name = "c", value = "v") => ({
   name, value, domain, path: "/", expires: -1, httpOnly: false, secure: true, sameSite: "Lax" as const,
@@ -219,5 +219,70 @@ describe("scoutSkipReason", () => {
     expect(scoutSkipReason({ ...all, reachable: true, failed, scouted: new Set() })).toBe("run_limit");
     expect(scoutSkipReason({ ...all, reachable: true, failed, scouted: new Set(), runScouts: 0 })).toBe("no_budget");
     expect(scoutSkipReason({ ...all, reachable: true, failed, scouted: new Set(), runScouts: 0, msLeft: 1e9 })).toBe("quota");
+  });
+});
+
+describe("fitRecoveryRequest", () => {
+  const host = "a.example";
+  const cookies = Array.from({ length: 8 }, (_, i) => cookie(host, `c${i}`, "v".repeat(300)));
+  const state = (entries: number) => ({
+    cookies, origins: [{ origin: `https://${host}`, localStorage: Array.from({ length: entries }, (_, i) => ({ name: `k${i}`, value: "x".repeat(900) })) }],
+  });
+  const request = (over: Partial<RecoveryScoutInput> = {}): Omit<RecoveryScoutInput, "session"> => ({
+    schemaVersion: "recovery.v1", runId: "run_1-r1", startUrl: `https://${host}/checkout`, live: true, goal: "Buy a grill from the shop.",
+    done: [], failed: { description: "Click 'Continue'", error: "Not found" }, remaining: [], values: [], timeoutSeconds: 175, ...over,
+  });
+  const steps = (n: number, length: number, text = "é") => Array.from({ length: n }, (_, i) => `${i} `.padEnd(length, text));
+  const values = (n: number, length: number) => Array.from({ length: n }, (_, i) => ({ key: `key${i}`, field: `Field ${i}`, value: "w".repeat(length) }));
+  const fit = (over: Partial<RecoveryScoutInput>, entries = 20) => {
+    const fitted = fitRecoveryRequest(request(over), state(entries), host);
+    // Valid, and within the limit exactly as the launcher gets it.
+    const input = RecoveryScoutInputSchema.parse(fitted.input);
+    expect(Buffer.byteLength(recoveryJobLine(input), "utf8")).toBeLessThanOrEqual(MAX_RECOVERY_REQUEST_BYTES);
+    return { ...fitted, input };
+  };
+
+  it("leaves a request that fits alone", () => {
+    const { input, sessionTruncated } = fit({ done: steps(5, 60), values: values(3, 20) }, 2);
+    expect(input.done).toHaveLength(5);
+    expect(input.values).toHaveLength(3);
+    expect(input.session.origins[0]!.localStorage).toHaveLength(2);
+    expect(sessionTruncated).toBe(false);
+  });
+
+  it("drops the oldest done steps first, and nothing else while that is enough", () => {
+    const done = steps(30, 200);
+    const { input, sessionTruncated } = fit({ done, remaining: [{ description: "Read the total", destructive: false }] }, 8);
+    expect(input.done.length).toBeGreaterThan(0);
+    expect(input.done.length).toBeLessThan(30);
+    expect(input.done).toEqual(done.slice(-input.done.length));
+    expect(input.remaining).toHaveLength(1);
+    expect(input.session.origins[0]!.localStorage).toHaveLength(8);
+    expect(sessionTruncated).toBe(false);
+  });
+
+  it("then drops the furthest remaining steps, but never a destructive one: the scout must know what not to do", () => {
+    const remaining = steps(15, 300).map((description, i) => ({ description, destructive: i === 14 }));
+    const { input, sessionTruncated } = fit({ done: steps(3, 100), remaining }, 8);
+    expect(input.done).toEqual([]);
+    expect(input.remaining.length).toBeGreaterThan(1);
+    expect(input.remaining.length).toBeLessThan(15);
+    expect(input.remaining).toEqual([...remaining.slice(0, input.remaining.length - 1), remaining[14]]);
+    expect(sessionTruncated).toBe(false);
+  });
+
+  it("a 12 KB session with a long scenario and 30 values: a valid request with every cookie", () => {
+    const long = { done: steps(30, 300), remaining: steps(15, 300).map((description) => ({ description, destructive: false })) };
+    const usual = fit({ ...long, values: values(30, 100) });
+    expect(usual.input.session.cookies).toHaveLength(cookies.length);
+    expect(usual.input.session.origins[0]!.localStorage.length).toBeGreaterThan(0);
+    expect(usual.input.values).toHaveLength(30);
+    expect(usual.sessionTruncated).toBe(true);
+    // Values too large to ever fit: the last ones go before any cookie does.
+    const huge = fit({ ...long, values: values(30, 500) });
+    expect(huge.input.session.cookies).toHaveLength(cookies.length);
+    expect(huge.input.values.length).toBeGreaterThan(0);
+    expect(huge.input.values.length).toBeLessThan(30);
+    expect(huge.sessionTruncated).toBe(true);
   });
 });
