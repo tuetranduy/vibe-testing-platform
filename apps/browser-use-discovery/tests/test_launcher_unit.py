@@ -355,6 +355,32 @@ def test_recovery_filters_session_and_url_from_model_requests_and_returned_route
     assert all(secret not in json.dumps(outbound) and secret not in response.line() for secret in sensitive)
 
 
+def test_recovery_fill_keys_cannot_replace_session_masks_in_model_requests():
+    from discovery_service.launcher import recovery_redactions, recovery_target
+
+    cookie = 'a-session-token-123'
+    fills = [
+        {'key': 'recovery-private-0', 'field': 'Promo code', 'value': 'spring-offer-234'},
+        {'key': 'recovery-private-0_', 'field': 'Delivery note', 'value': 'front-desk-345'},
+        {'key': 'recovery-private-1', 'field': 'Pickup code', 'value': 'pickup-code-456'},
+    ]
+    request = _recovery_request(
+        session={'cookies': [{'name': 'sid', 'value': cookie, 'domain': '127.0.0.1', 'path': '/',
+                             'expires': -1, 'secure': False, 'httpOnly': True, 'sameSite': 'Lax'}], 'origins': []},
+        values=fills,
+    )
+    target = recovery_target(Config('http://127.0.0.1:4599/', 'scripted'), request.startUrl, False)
+    redact = recovery_redactions(request, target, include_values=True)
+    messages = [{'content': cookie}, {'content': request.startUrl}, *[{'content': v['value']} for v in fills]]
+    outbound = redact({'messages': messages})['messages']
+
+    assert cookie not in outbound[0]['content']
+    assert request.startUrl not in outbound[1]['content']
+    fill_masks = [f"<secret:{v['key']}>" for v in fills]
+    assert all(message['content'] not in fill_masks for message in outbound[:2])
+    assert [message['content'] for message in outbound[2:]] == fill_masks
+
+
 def test_recover_discards_route_matching_destructive_remaining_step(tmp_path):
     from discovery_service.launcher import recover
 

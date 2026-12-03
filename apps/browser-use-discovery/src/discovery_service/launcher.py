@@ -819,10 +819,17 @@ def recovery_redactions(request: RecoveryRequest, target: FixtureTarget | LiveTa
                 sensitive.update(storage_strings(json.loads(item.value)))
             except (ValueError, RecursionError):
                 pass
-    values = {f'recovery-private-{i}': value for i, value in enumerate(sorted(sensitive)) if len(value) >= 4}
-    if include_values:
-        values.update({v.key: v.value for v in request.values if v.key and v.value})
-    forms = secret_forms(values)
+    fill_values = {v.key: v.value for v in request.values if v.key and v.value} if include_values else {}
+    private_values: dict[str, str] = {}
+    for i, value in enumerate(sorted(sensitive)):
+        if len(value) < 4:
+            continue
+        label = f'recovery-private-{i}'
+        # Fill keys come from the run. Reserve them before assigning labels to session data.
+        while label in fill_values:
+            label += '_'
+        private_values[label] = value
+    forms = secret_forms(private_values | fill_values)
     return lambda data: redact_forms(data, forms)
 
 

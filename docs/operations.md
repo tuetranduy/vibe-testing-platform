@@ -33,7 +33,6 @@ Keep tenant recovery disabled until the security review passes and a hosted-mode
 1. **A security review.** It must look at:
    - The sandbox receives the target host's cookies, including HttpOnly tokens, and the target origin's localStorage.
      Review how the broker masks known values in model requests and how it handles short, derived or encoded values.
-     Resolve the known collision between a submitted fill key and an internal session redaction label.
    - Review sites that store plaintext credentials and the treatment of short passwords embedded in longer text.
    - Verify that logs and events keep URLs, session contents and fill values out.
 2. **A hosted-model benchmark.** It costs money and needs approval:
