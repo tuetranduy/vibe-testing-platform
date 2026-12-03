@@ -3777,36 +3777,6 @@ describe("recovery scout", () => {
       expect(types(c.events, ["assistance.requested"])).toEqual(["assistance.requested"]);
     });
 
-    it("a select's and a textarea's value reach the scout; an unreadable field and a PASSWORD one do not (R13)", async () => {
-      const facts: Record<string, Partial<FieldFacts>> = {
-        "Pick the country": { tag: "select", type: null },
-        "Type the notes": { tag: "textarea", type: null },
-        "Type the pin": { tag: "input", type: "PASSWORD" },
-      };
-      const { recorder } = fakeRecorder();
-      recorder.describeField = async () => ({ ...FIELD, ...facts[currentStep()] });
-      let current = "";
-      const currentStep = () => current;
-      const session = new FakeSession({
-        observe: (instruction) => {
-          current = Object.keys(facts).find((d) => instruction.includes(d)) ?? current;
-          return instruction.includes("Click the") ? [] : [{ selector: "xpath=/html[1]/body[1]/f[1]", description: "field", method: "fill", arguments: [] }];
-        },
-        extract: () => ({ cartCount: 1 }),
-      });
-      Object.assign(session.page, lost().page);
-      const { deps, inputs } = scoutDeps();
-      const form = stepsWith(
-        step("select", "Pick the country", { inputRef: { source: "testData", key: "country" } }),
-        step("fill", "Type the notes", { inputRef: { source: "testData", key: "notes" } }),
-        step("fill", "Type the pin", { inputRef: { source: "testData", key: "pin" } }),
-      );
-      await run({ deps, plan: form, session, recorder, ctxOptions: { testData: { country: "de", notes: "ring twice", pin: "4821" } } });
-      expect(inputs).toHaveLength(1);
-      expect(inputs[0]!.values.map((v) => v.key)).toEqual(["country", "notes"]);
-      expect(JSON.stringify(inputs[0])).not.toContain("4821");
-    });
-
     it("an engine error from the scout port is a failed scout, not the end of exploration (R15)", async () => {
       const { deps } = scoutDeps({}, () => { throw new StorageError("the broker's store failed"); });
       const { events } = await run({ deps, assistance: stop });
@@ -3832,6 +3802,142 @@ describe("recovery scout", () => {
       expect(checks).toEqual([box]);
       expect(inputs).toHaveLength(1);
       expect(inputs[0]!.values.map((v) => v.key)).toEqual(["email"]);
+    });
+  });
+
+  describe("which typed values reach the scout (R13)", () => {
+    const VALUE = "hunter2-value";
+    const stepsWith = (...more: PlannedStep[]) => planOf(step("navigate", "Open"), ...more, step("click", grills), step("capture_checkpoint", "Capture", { checkpoint: "after_add", criterionIds: ["AC-1"] }));
+    const stuck = () => lost(TARGET, "Click the");
+    /** A recorder whose every field reads as `facts`; null: the read fails. */
+    const reading = (facts: Partial<FieldFacts> | null, opts: FakeRecorderOptions = {}) => {
+      const { recorder } = fakeRecorder(opts);
+      recorder.describeField = async () => {
+        if (!facts) throw new Error("the field is gone");
+        return { ...FIELD, ...facts };
+      };
+      return recorder;
+    };
+    const sent = async (opts: Parameters<typeof run>[0]) => {
+      const { deps, inputs } = scoutDeps();
+      await run({ session: stuck(), ...opts, deps });
+      expect(inputs).toHaveLength(1);
+      return inputs[0]!;
+    };
+
+    // No key, label or step text here is an English word for a password: only the field itself can tell.
+    const rows: { name: string; kind?: "fill" | "select"; facts: Partial<FieldFacts> | null; role?: string; required?: boolean; crosses: boolean }[] = [
+      { name: "a text input, or one with no type attribute (read as text)", facts: { type: "text" }, crosses: true },
+      { name: "an email input", facts: { type: "email" }, crosses: true },
+      { name: "a textarea", facts: { tag: "textarea", type: null }, crosses: true },
+      { name: "a password input", facts: { type: "password" }, crosses: false },
+      { name: "a password input with an upper-case type", facts: { type: "PASSWORD" }, crosses: false },
+      { name: "a label (the input it labels is typed into)", facts: { tag: "label", type: null }, crosses: false },
+      { name: "a span inside a label", facts: { tag: "span", type: null }, crosses: false },
+      { name: "a contenteditable element", facts: { tag: "div", type: null }, crosses: false },
+      { name: "a field that cannot be read", facts: null, crosses: false },
+      { name: "a radio button (ticked, not typed)", facts: { type: "radio" }, role: "radio", crosses: false },
+      { name: "a native select", kind: "select", facts: { tag: "select", type: null }, crosses: true },
+      { name: "a custom dropdown's input", kind: "select", facts: { type: "text" }, role: "combobox", crosses: true },
+      { name: "a custom dropdown's div", kind: "select", facts: { tag: "div", type: null }, role: "combobox", crosses: true },
+      { name: "a select step on a password input", kind: "select", facts: { type: "password" }, crosses: false },
+      { name: "a select step on a field that cannot be read", kind: "select", facts: null, crosses: false },
+      { name: "a required text input the plan left empty", facts: { type: "text", label: "Clave" }, required: true, crosses: true },
+      { name: "a required select the plan left empty", kind: "select", facts: { tag: "select", type: null, label: "Clave" }, required: true, crosses: true },
+      { name: "a required PASSWORD input the plan left empty", facts: { type: "PASSWORD", label: "Clave" }, required: true, crosses: false },
+    ];
+    it.each(rows)("$name: crosses $crosses", async ({ kind = "fill", facts, role, required, crosses }) => {
+      const recorder = reading(facts, role ? { describe: () => ({ role, name: VALUE, text: null }) } : {});
+      const typed: string[] = [];
+      recorder.fill = async (_page, _selector, value) => void typed.push(value);
+      recorder.select = async (_page, _selector, value) => void typed.push(value);
+      recorder.check = async () => void typed.push(VALUE);
+      let scans = 0;
+      if (required) recorder.requiredEmptyFields = async () => ({ touched: true, fields: scans++ === 0 ? [{ selector: "xpath=/html[1]/body[1]/r[1]", how: kind }] : [] });
+      const input = await sent({
+        plan: stepsWith(required ? step("submit", "Submit the form") : step(kind, "Fill Contrasena", { inputRef: { source: "testData", key: "clave" } })),
+        recorder, ctxOptions: { testData: { clave: VALUE } },
+      });
+      expect(typed).toContain(VALUE);
+      expect(input.values.map((v) => v.value)).toEqual(crosses ? [VALUE] : []);
+      expect(JSON.stringify(input).includes(VALUE)).toBe(crosses);
+    });
+
+    it.each([
+      { name: "a password input", facts: { type: "password" } },
+      { name: "a label", facts: { tag: "label", type: null } },
+    ])("a password typed into $name stays out of the goal and the step texts too", async ({ facts }) => {
+      const input = await sent({
+        plan: stepsWith(step("fill", `Fill Contrasena with ${VALUE}`, { inputRef: { source: "literal", key: VALUE } })),
+        recorder: reading(facts),
+        requirement: { ...requirementWith([cartFact]), originalText: `Entrar con ${VALUE}, then add the grill` },
+      });
+      expect(JSON.stringify(input)).not.toContain(VALUE);
+      expect(input.goal).toContain("then add the grill");
+    });
+
+    it("a short value typed through a label is left out as a word, not inside other words", async () => {
+      const input = await sent({
+        plan: stepsWith(step("fill", "Fill Cantidad with 1", { inputRef: { source: "literal", key: "1" } })),
+        recorder: reading({ tag: "label", type: null }),
+        requirement: { ...requirementWith([cartFact]), originalText: "Add 1 iPhone 17 Pro" },
+      });
+      expect(input.goal).toContain("Add [REDACTED] iPhone 17 Pro");
+      expect(input.done.at(-1)).toBe("Fill Cantidad with [REDACTED]");
+    });
+
+    it("a password also typed into a text field under another key stays out", async () => {
+      const recorder = reading({});
+      const types = ["password", "text", "text"];
+      let current = -1;
+      const session = stuck();
+      const observe = session.observe.bind(session);
+      session.observe = async (...args: Parameters<typeof observe>) => { if (args[0].includes("Fill")) current++; return observe(...args); };
+      recorder.describeField = async () => ({ ...FIELD, type: types[current]! });
+      const input = await sent({
+        plan: stepsWith(
+          step("fill", "Fill Contrasena", { inputRef: { source: "testData", key: "clave" } }),
+          step("fill", "Fill Repetir", { inputRef: { source: "testData", key: "repetir" } }),
+          step("fill", "Fill Correo", { inputRef: { source: "testData", key: "correo" } }),
+        ),
+        session, recorder, ctxOptions: { testData: { clave: VALUE, repetir: VALUE, correo: "me@shop.test" } },
+      });
+      expect(input.values.map((v) => v.key)).toEqual(["correo"]);
+      expect(JSON.stringify(input)).not.toContain(VALUE);
+    });
+
+    it.each([{ required: false }, { required: true }])("a text input that turns into a password input when typed into stays out (required: $required)", async ({ required }) => {
+      const recorder = reading({});
+      let type = "text";
+      recorder.describeField = async () => ({ ...FIELD, label: "Clave", type });
+      recorder.fill = async () => { type = "password"; };
+      let scans = 0;
+      if (required) recorder.requiredEmptyFields = async () => ({ touched: true, fields: scans++ === 0 ? [{ selector: "xpath=/html[1]/body[1]/r[1]", how: "fill" }] : [] });
+      const input = await sent({
+        plan: stepsWith(required ? step("submit", "Submit the form") : step("fill", "Fill Contrasena", { inputRef: { source: "testData", key: "clave" } })),
+        recorder, ctxOptions: { testData: { clave: VALUE } },
+      });
+      expect(type).toBe("password");
+      expect(JSON.stringify(input)).not.toContain(VALUE);
+    });
+
+    it.each([{ type: "password", asked: 0 }, { type: "text", asked: 1 }])("a page address with the value of a $type input in its query: scouts asked $asked", async ({ type, asked }) => {
+      const session = stuck();
+      const recorder = reading({ type });
+      // A form without a method submits its fields in the address.
+      recorder.fill = async (_page, _selector, value) => { session.url = `${TARGET}?clave=${encodeURIComponent(value)}`; };
+      const { deps, inputs } = scoutDeps();
+      const { events } = await run({ deps, session, recorder, plan: stepsWith(step("fill", "Fill Contrasena", { inputRef: { source: "testData", key: "clave" } })), ctxOptions: { testData: { clave: "hunter 2&value" } } });
+      expect(inputs).toHaveLength(asked);
+      expect(events.filter((e) => e.type === "recovery.skipped").map((e) => e.payload)).toEqual(asked ? [] : [expect.objectContaining({ reason: "unsupported_target" })]);
+    });
+
+    it("a password whose typing failed stays out of the failed step's text", async () => {
+      const recorder = reading({ type: "password" });
+      recorder.fill = async () => { throw new Error("recorder: fill failed: element is not enabled"); };
+      const input = await sent({ plan: stepsWith(step("fill", `Fill Contrasena with ${VALUE}`, { inputRef: { source: "literal", key: VALUE } })), recorder });
+      expect(input.failed.error).toContain("not enabled");
+      expect(JSON.stringify(input)).not.toContain(VALUE);
     });
   });
 

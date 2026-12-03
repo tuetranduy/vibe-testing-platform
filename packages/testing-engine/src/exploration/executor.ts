@@ -474,9 +474,15 @@ interface StepDraft {
   discoveryRoute?: boolean;
 }
 
-/** A field's kind for the scout, lowercased: its `type`, else its tag (a select or a textarea); null when it could not be read. */
-function kindOfField(facts: FieldFacts | null): string | null {
-  return facts ? (facts.type ?? facts.tag).toLowerCase() : null;
+/**
+ * What the scout may know of a value typed into this field. Only a field read as an input (not a password one), select or
+ * textarea is `safe`: typing into any other element (a label, a span in one) can land in a password input. A dropdown's
+ * option is chosen, not typed, so its element can be anything. `unknown` is treated as a password.
+ */
+function scoutField(facts: FieldFacts | null, how: "fill" | "select"): "safe" | "password" | "unknown" {
+  if (!facts) return "unknown";
+  if (facts.type?.toLowerCase() === "password") return "password";
+  return how === "select" || ["input", "select", "textarea"].includes(facts.tag) ? "safe" : "unknown";
 }
 
 /** What the generator is told about a field the recorder cannot describe. */
@@ -736,8 +742,9 @@ class ExplorationRun {
   /** Scenarios that had their scout, and the scouts started this run (the scout's own limits). */
   private readonly scouted = new Set<string>();
   private runScouts = 0;
-  /** The field type each fill step typed into, read from the page BEFORE typing, only when a scout is configured; null: unreadable. */
-  private readonly fillTypes = new Map<string, string | null>();
+  /** Only with a scout configured: the fill steps that typed into a `safe` field (`scoutField`), and the values typed into any other. */
+  private readonly safeFills = new Set<string>();
+  private readonly withheld = new Set<string>();
   private readonly visibleFacts: Set<string>;
   private readonly inputs: InputGenerator;
   /**
@@ -1061,6 +1068,37 @@ class ExplorationRun {
     return out;
   }
 
+  /**
+   * `stripSecrets` for text the scout gets: also without the values typed into a field that is, or may be, a password's
+   * (the requirement and the steps can spell them out). One under 4 characters goes only as a whole word ("1", not "17").
+   */
+  private stripForScout(text: string): string {
+    const secrets = new Set(this.secretValues());
+    let out = text;
+    for (const value of [...new Set([...secrets, ...this.withheld])].sort((a, b) => b.length - a.length)) {
+      const body = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const short = value.length < 4 && !secrets.has(value);
+      out = out.replace(new RegExp(short ? `(?<![\\p{L}\\p{N}])${body}(?![\\p{L}\\p{N}])` : body, "gu"), "[REDACTED]");
+    }
+    return out;
+  }
+
+  /** Called after a value was typed, with the field as it was read before: marks the fill safe, or withholds its value. */
+  private async noteTyped(stepId: string, selector: string, value: string, before: FieldFacts | null, how: "fill" | "select"): Promise<void> {
+    let field = scoutField(before, how);
+    // A text input can turn into a password one when it gets the focus. Gone from the page: the first reading stands.
+    if (field === "safe" && how === "fill") {
+      const now = (await this.recorder.describeField?.(this.page, selector).catch(() => null)) ?? null;
+      if (scoutField(now, how) === "password") field = "password";
+    }
+    if (field === "safe") this.safeFills.add(stepId);
+    else this.withhold(value);
+  }
+
+  private withhold(value: string): void {
+    if (value.trim()) this.withheld.add(value);
+  }
+
   /** The keys any scenario's steps or plans reference as a secret: such a key never crosses as a value, in any scenario. */
   private secretKeys(): Set<string> {
     const keys = new Set<string>();
@@ -1104,10 +1142,12 @@ class ExplorationRun {
     // A plain anchor is not part of the page's address; a client-side route is, and the scout cannot be given it.
     const routeFragment = hashAt >= 0 && /^#[/!]/.test(pageUrl.slice(hashAt));
     const startUrl = hashAt >= 0 ? pageUrl.slice(0, hashAt) : pageUrl;
+    // A form sent by GET puts what was typed in the address: one with a withheld value is not given to the scout.
+    const typedInUrl = [...new URLSearchParams(startUrl.slice(startUrl.indexOf("?") + 1)).values()].some((v) => this.withheld.has(v));
     const state = {
       scouted: this.scouted, runScouts: this.runScouts, scenarioId: scenario.id, failed, allowanceMs,
       msLeft: this.ctx.deadlineAt ? this.ctx.deadlineAt.getTime() - this.ctx.now().getTime() : Number.POSITIVE_INFINITY,
-      reachable: deps.reachable && !routeFragment, currentHost: hostOf(pageUrl), targetHost: hostOf(this.ctx.request.targetUrl),
+      reachable: deps.reachable && !routeFragment && !typedInUrl, currentHost: hostOf(pageUrl), targetHost: hostOf(this.ctx.request.targetUrl),
     };
     let skip = scoutSkipReason({ ...state, quotaOk: true });
     if (skip === null) {
@@ -1126,7 +1166,7 @@ class ExplorationRun {
 
     // Credential values go first, then key-based redaction, then the cut: a cut could split a value the strip would miss.
     const limit = (text: string, max: number): string => {
-      const clean = this.redactString(this.stripSecrets(text));
+      const clean = this.redactString(this.stripForScout(text));
       return clean.length <= max ? clean : `${clean.slice(0, max - 1).trimEnd()}\u2026`;
     };
     let storage;
@@ -1217,27 +1257,20 @@ class ExplorationRun {
 
   /**
    * The fills this scenario's golden path made, with the values they typed (secrets carry no value). Not a value the
-   * scout may use: a fill into a password field (by its recorded type, in any language), and a box the executor ticked.
+   * scout may use: one typed into a field not known to be safe (`scoutField`), under any key, and a box the executor ticked.
    */
   private scoutFills(done: PlannedStep[]): { fills: Parameters<typeof scoutValues>[0]; literalKeys: Set<string> } {
     const ids = new Set(done.map((s) => s.id));
-    const passwordKeys = new Set<string>();
-    for (const step of this.steps) {
-      if (step.kind === "fill" && step.inputRef && this.fillTypes.get(step.id) === "password") passwordKeys.add(step.inputRef.key);
-    }
-    const secrets = this.secretValues();
-    const leaks = (text: string): boolean => secrets.some((secret) => text.includes(secret));
+    const leaks = (text: string): boolean => this.stripForScout(text) !== text;
     const fills: Parameters<typeof scoutValues>[0] = [];
     const literalKeys = new Set<string>();
     for (const step of this.steps) {
       const ref = step.inputRef;
       if (step.kind !== "fill" || step.outcome !== "SUCCESS" || !step.onGoldenPath || !ref || !step.plannedStepId || !ids.has(step.plannedStepId)) continue;
-      if (step.fillMethod === "check") continue;
       // Credential values are stripped from the field before it is cut to 160 characters.
-      const field = this.stripSecrets(step.instruction.replace(/^By name: /, "")).slice(0, 160);
+      const field = this.stripForScout(step.instruction.replace(/^By name: /, "")).slice(0, 160);
       if (ref.source === "secret") { fills.push({ source: "secret", key: ref.key, field, value: "" }); continue; }
-      // An unreadable field type is not known to be safe: the fill stays out, like a password field's.
-      if (passwordKeys.has(ref.key) || !this.fillTypes.get(step.id)) continue;
+      if (!this.safeFills.has(step.id)) continue;
       const data = this.ctx.request.testData;
       const value = ref.source === "literal" ? ref.key
         : Object.hasOwn(data, ref.key) ? String(data[ref.key] ?? "") : this.generated.get(ref.key);
@@ -1919,9 +1952,8 @@ class ExplorationRun {
       ...(generated ? { generatedValue: generated.value, llm: generated.llm } : {}),
     };
     let chose: "select" | "choose" | void = undefined;
-    // The scout needs the field's type before anything is typed (a field re-rendered afterwards cannot be read again).
-    // `null`: the read failed. A field read as not an `<input>` has no type of its own: its tag stands in (select, textarea).
-    const fieldType = this.deps.recoveryScout ? kindOfField(await describe()) : null;
+    // The scout needs the field read before anything is typed (a field re-rendered afterwards cannot be read again).
+    const before = this.deps.recoveryScout ? await describe() : null;
     try {
       if (radio && this.recorder.check) {
         const option = normalizeName(value);
@@ -1934,11 +1966,12 @@ class ExplorationRun {
       else chose = await this.recorder.select(this.page, located.element.selector, value);
     } catch (err) {
       this.rethrowIfFatal(err);
+      if (scoutField(before, how) === "password") this.withhold(value);
       await this.record({ ...base, outcome: "FAILED", error: firstLine(err) });
       return "failed";
     }
     const recorded = await this.record({ ...base, outcome: "SUCCESS", onGoldenPath: true, ...(radio ? { fillMethod: "check" as const } : chose === "choose" ? { fillMethod: "choose" as const } : {}) });
-    if (this.deps.recoveryScout) this.fillTypes.set(recorded.id, fieldType);
+    if (this.deps.recoveryScout && !radio) await this.noteTyped(recorded.id, located.element.selector, value, before, how);
     if (how === "fill" && !radio) this.typed.push({ step, located, value, ...(generated ? { generatedValue: generated.value } : {}) });
     return "ok";
   }
@@ -2013,7 +2046,7 @@ class ExplorationRun {
       return;
     }
     const added = await this.record({ ...base, outcome: "SUCCESS", onGoldenPath: true });
-    this.fillTypes.set(added.id, kindOfField(read));
+    if (this.deps.recoveryScout && field.how !== "check") await this.noteTyped(added.id, field.selector, input!.value, read, field.how);
     if (field.how === "fill") {
       const element: ObservedElement = { selector: field.selector, description: name, method: "fill", arguments: [] };
       this.typed.push({
