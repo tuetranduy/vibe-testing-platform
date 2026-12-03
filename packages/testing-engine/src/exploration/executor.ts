@@ -761,6 +761,8 @@ class ExplorationRun {
   private assistanceCount = 0;
   /** Scenarios that had their scout, and the scouts started this run (the scout's own limits). */
   private readonly scouted = new Set<string>();
+  // A reset clears browser state. It cannot establish whether a changed server-side account is shared.
+  private scoutMayHaveChangedSite = false;
   private runScouts = 0;
   /** Only with a scout configured: the fill steps that typed into a `safe` field (`scoutField`), and the values typed into any other (true: a password input). */
   private readonly safeFills = new Set<string>();
@@ -1242,13 +1244,16 @@ class ExplorationRun {
     try {
       result = await deps.port.scout(input, { signal: AbortSignal.any([this.ctx.signal, this.input.budget, own]) });
     } catch (err) {
+      const notStarted = err instanceof DiscoveryPortError && (err.failure === "busy" || err.notStarted);
+      if (!notStarted) this.scoutMayHaveChangedSite = true;
       if (this.ctx.signal.aborted) throw this.ctx.signal.reason;
       if (err instanceof CancelledError) throw err;
       const failure: DiscoveryOutcomeReason = own.aborted ? "worker_deadline"
         : err instanceof DiscoveryPortError
           ? (err.failure === "busy" ? "broker_busy" : err.failure === "invalid_result" ? "invalid_result" : "broker_unavailable")
           : "broker_unavailable";
-      await this.ctx.publish({ type: "recovery.failed", message: `Browser Use could not look for a way past step ${failed.id} (${failure})`, payload: { ...event, reason: failure } });
+      await this.ctx.publish({ type: "recovery.failed", message: `Browser Use could not look for a way past step ${failed.id} (${failure})`,
+        payload: { ...event, reason: failure, ...(notStarted ? { siteWrites: 0 } : {}) } });
       this.deps.logger?.warn?.({ runId: this.ctx.runId, ...event, reason: failure }, "recovery scout failed");
       // The exploration budget ending during the scout stops the run, as it does during a replan; an engine error does not.
       this.rethrowCancelOrBudget(err);
@@ -1257,11 +1262,14 @@ class ExplorationRun {
       clearInterval(keepAlive);
     }
     if (this.ctx.signal.aborted) throw this.ctx.signal.reason;
+    const writes = result.siteWrites === undefined ? {} : { siteWrites: result.siteWrites };
+    if (result.siteWrites !== 0) this.scoutMayHaveChangedSite = true;
 
     const route = result.route;
     if (result.status !== "COMPLETED" || !route) {
       const failure: DiscoveryOutcomeReason = result.reason ?? "no_result";
-      await this.ctx.publish({ type: "recovery.failed", message: `Browser Use did not finish looking for a way past step ${failed.id} (${failure})`, payload: { ...event, reason: failure } });
+      await this.ctx.publish({ type: "recovery.failed", message: `Browser Use did not finish looking for a way past step ${failed.id} (${failure})`,
+        payload: { ...event, reason: failure, ...writes } });
       return null;
     }
     await this.ctx.publish({
@@ -1272,6 +1280,7 @@ class ExplorationRun {
         ...(route.reason ? { reason: route.reason } : {}),
         ...(result.statistics ? { statistics: result.statistics } : {}),
         ...(sessionTruncated ? { sessionTruncated: true as const } : {}),
+        ...writes,
       },
     });
     const usable = usableRoute(result);
@@ -2265,11 +2274,15 @@ class ExplorationRun {
         this.rethrowIfFatal(err);
         return null;
       });
-      if (fact) facts.set(request.key, fact);
+      if (fact) facts.set(request.key, this.scoutFact(fact));
     }
     // Keep evidence from the same moment as a transient reading, before any slow extraction/lookup.
     const artifacts = facts.size > 0 ? await this.screenshot(`${checkpoint}.png`, `at checkpoint ${checkpoint}`) : null;
     return { stepId, facts, artifacts };
+  }
+
+  private scoutFact(fact: ObservedFact): ObservedFact {
+    return this.scoutMayHaveChangedSite ? { ...fact, affectedByRecoveryScout: true } : fact;
   }
 
   private async checkpoint(step: PlannedStep): Promise<Attempt> {
@@ -2289,7 +2302,7 @@ class ExplorationRun {
         this.rethrowIfFatal(err);
         return null;
       });
-      if (bound) early.set(request.key, bound);
+      if (bound) early.set(request.key, this.scoutFact(bound));
     }
     const remaining = requests.filter((r) => !early.has(r.key));
 
@@ -2300,7 +2313,7 @@ class ExplorationRun {
       values = extracted;
     }
 
-    const captured: ObservedFact[] = [urlFact(this.page, { checkpoint, stepId })];
+    const captured: ObservedFact[] = [this.scoutFact(urlFact(this.page, { checkpoint, stepId }))];
     for (const request of requests) {
       const observed = early.get(request.key);
       if (observed) {
@@ -2354,7 +2367,7 @@ class ExplorationRun {
           if (counted?.provenance === "DOM_VERIFIED") fact = counted;
         }
       }
-      captured.push(fact);
+      captured.push(this.scoutFact(fact));
     }
 
     await this.reserve();
@@ -3084,6 +3097,7 @@ class ExplorationRun {
       ...(draft.fillMethod !== undefined ? { fillMethod: draft.fillMethod } : {}),
       ...(draft.actMethod !== undefined ? { actMethod: draft.actMethod } : {}),
       ...(draft.judgment !== undefined ? { judgment: draft.judgment } : {}),
+      ...(draft.judgment !== undefined && this.scoutMayHaveChangedSite ? { affectedByRecoveryScout: true } : {}),
       ...(draft.signInPrompt ? { signInPrompt: true } : {}),
       ...(draft.siteError !== undefined ? { siteError: draft.siteError.slice(0, 200) } : {}),
       ...(draft.discoveryRoute ? { discoveryRoute: true } : {}),

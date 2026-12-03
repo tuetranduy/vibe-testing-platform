@@ -24,17 +24,26 @@ export const verifyStage: EngineStages["verify"] = (ctx, stored, plan, explorati
   const requirement = resolveTestDataValues(stored, { ...generatedTestData(exploration?.steps ?? []), ...(ctx.request.testData ?? {}) });
   const redactText = (s: string) => clip(String(ctx.redact(s)));
   const several = plan.scenarios.length > 1;
+  const steps = exploration?.steps ?? [];
+  const facts = exploration?.facts ?? [];
+  const latestFact = new Map(facts.map((f) => [`${f.key}@${f.checkpoint}`, f]));
   return requirement.criteria.map((criterion): ProvisionalResult => {
     const scenario = scenarioOfCriterion(plan, criterion.id);
-    const steps = exploration?.steps ?? [];
+    const scenarioSteps = several ? steps.filter((s) => stepScenario(s) === scenario.id) : steps;
     const r = verifyCriterion({
       criterion,
-      facts: exploration?.facts ?? [],
+      facts,
       blocked: plan.blockedCriteria,
-      steps: several ? steps.filter((s) => stepScenario(s) === scenario.id) : steps,
+      steps: scenarioSteps,
       stopReason: (several ? exploration?.scenarioStops?.[scenario.id] : undefined) ?? exploration?.stopReason ?? "COMPLETED",
       plan: several ? { ...plan, scenarios: [scenario] } : plan,
     });
+    const affected = criterion.expectedOutcome.kind === "semantic"
+      ? scenarioSteps.findLast((s) => s.kind === "judge" && s.outcome === "SUCCESS" && s.judgment?.criterionId === criterion.id)?.affectedByRecoveryScout
+      : r.factRefs.some((ref) => latestFact.get(`${ref.key}@${ref.checkpoint}`)?.affectedByRecoveryScout);
+    if (affected && r.status !== "BLOCKED") {
+      return ProvisionalResultSchema.parse({ ...r, expected: redactText(r.expected), status: "INCONCLUSIVE", reason: "RECOVERY_SCOUT_MAY_HAVE_CHANGED_SITE", actual: null });
+    }
     return ProvisionalResultSchema.parse({ ...r, expected: redactText(r.expected), actual: r.actual === null ? null : redactText(r.actual) });
   });
 };

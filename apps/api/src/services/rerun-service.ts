@@ -11,6 +11,7 @@ import {
   EventRepository,
   GeneratedTestRepository,
   RequirementRepository,
+  ResultRepository,
   RunRepository,
   SecretRepository,
   newId,
@@ -37,6 +38,7 @@ import { TestRunService, canonical, isUniqueViolation } from "./test-run-service
 export interface SavedTest {
   requirement: NormalizedRequirement;
   test: GeneratedTest;
+  scoutAffectedCriteria: string[];
 }
 
 export type CreatedRun = { run: TestRun; event: Awaited<ReturnType<EventRepository["append"]>> };
@@ -55,14 +57,17 @@ export class RerunService {
     if (!isTerminalLifecycle(source.lifecycle)) {
       throw new HttpError(409, "RUN_NOT_FINISHED", "A run can be rerun once it has finished");
     }
-    const [test, requirement] = await Promise.all([
+    const [test, requirement, results] = await Promise.all([
       new GeneratedTestRepository(this.deps.db).findByRun(source.id),
       new RequirementRepository(this.deps.db).findLatest(source.id),
+      new ResultRepository(this.deps.db).listByRun(source.id),
     ]);
     if (!test || test.compiledCriteria.length === 0 || !requirement?.confirmedAt) {
       throw new HttpError(409, "NOTHING_TO_RERUN", "This run has no generated Playwright test to rerun");
     }
-    return { test, requirement };
+    const scoutAffectedCriteria = results.filter((r) => r.reason === "RECOVERY_SCOUT_MAY_HAVE_CHANGED_SITE" ||
+      ("review" in r && r.review?.originalReason === "RECOVERY_SCOUT_MAY_HAVE_CHANGED_SITE")).map((r) => r.criterionId);
+    return { test, requirement, scoutAffectedCriteria };
   }
 
   /** `422 TARGET_NOT_ALLOWED` when the target is no longer allowed (checked again for every rerun). */
@@ -115,7 +120,10 @@ export class RerunService {
       id: input.runId,
       tenantId: input.tenantId,
       targetUrl: input.source.targetUrl,
-      request: input.stored,
+      request: {
+        ...input.stored,
+        ...(input.saved.scoutAffectedCriteria.length ? { rerunScoutAffectedCriteria: input.saved.scoutAffectedCriteria } : {}),
+      },
       idempotencyKey: input.idempotencyKey ?? null,
       requestHash: input.requestHash ?? null,
       ownerUserId: input.ownerUserId,

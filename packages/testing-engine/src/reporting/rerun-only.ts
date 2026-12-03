@@ -28,13 +28,19 @@ import { clip } from "../verification/normalize";
  * discovery result. The rerun's error text (already redacted by the stage) becomes `actual`, and its evidence
  * belongs to every criterion it did not pass.
  */
-export function rerunOnlyResults(requirement: NormalizedRequirement, test: GeneratedTest, rerun: RerunResult): CriterionResult[] {
+export function rerunOnlyResults(
+  requirement: NormalizedRequirement, test: GeneratedTest, rerun: RerunResult, scoutAffectedCriteria: readonly string[] = [],
+): CriterionResult[] {
   const compiled = new Set(test.compiledCriteria);
+  const scoutAffected = new Set(scoutAffectedCriteria);
   return requirement.criteria.map((c) => {
     const outcome: RerunOutcome = compiled.has(c.id) ? (rerun.perCriterion[c.id] ?? "NOT_REACHED") : "UNAVAILABLE";
     let status: CriterionResult["status"];
     let reason: StatusReason | null = null;
-    if (!compiled.has(c.id)) {
+    if (scoutAffected.has(c.id)) {
+      status = "INCONCLUSIVE";
+      reason = "RECOVERY_SCOUT_MAY_HAVE_CHANGED_SITE";
+    } else if (!compiled.has(c.id)) {
       status = "INCONCLUSIVE";
       reason = "NOT_IN_GENERATED_TEST";
     } else if (outcome === "PASSED") {

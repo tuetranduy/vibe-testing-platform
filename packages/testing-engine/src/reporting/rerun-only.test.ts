@@ -61,6 +61,11 @@ const rerun = (perCriterion: RerunResult["perCriterion"], patch: Partial<RerunRe
 const rows = (r: ReturnType<typeof rerunOnlyResults>) => r.map((c) => [c.criterionId, c.status, c.reason, c.verdictSource, c.rerunOutcome]);
 
 describe("rerunOnlyResults (V1.1 F5)", () => {
+  it("preserves the scout reason even if the saved assertion passes", () => {
+    const result = rerunOnlyResults(requirement, test, rerun({ "AC-1": "PASSED" }), ["AC-1"]);
+    expect(result[0]).toMatchObject({ status: "INCONCLUSIVE", reason: "RECOVERY_SCOUT_MAY_HAVE_CHANGED_SITE" });
+  });
+
   it("PASSED → PASS and ASSERTION_FAILED → FAIL, both confirmed by the rerun; not compiled → NOT_IN_GENERATED_TEST", () => {
     const results = rerunOnlyResults(
       requirement,

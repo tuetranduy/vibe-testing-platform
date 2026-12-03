@@ -3413,6 +3413,44 @@ describe("recovery scout", () => {
     expect(outcome.facts.map((f) => f.key)).toContain("cartCount");
   });
 
+  it.each([
+    [1, true], [undefined, true], [0, undefined],
+  ])("marks post-scout facts when the proxy write count is %s", async (siteWrites, affected) => {
+    const { deps } = scoutDeps({}, () => ({ ...found, siteWrites }));
+    const { outcome } = await run({ deps });
+    expect(outcome.facts.find((f) => f.key === "cartCount")).toBeDefined();
+    expect(outcome.facts.find((f) => f.key === "cartCount")?.affectedByRecoveryScout).toBe(affected);
+  });
+
+  it.each([
+    ["not_found", 1, true], ["blocked", 1, true], ["lost_reply", undefined, true],
+    ["busy", undefined, undefined], ["not_found", 0, undefined],
+  ] as const)("preserves earlier facts and handles later scenarios after %s with count %s", async (kind, siteWrites, affected) => {
+    const before = { ...cartFact, checkpoint: "before_add" };
+    const first = planOf(step("navigate", "Open"), step("capture_checkpoint", "Capture before the scout", {
+      checkpoint: before.checkpoint, criterionIds: ["AC-1"],
+    }), step("click", grills));
+    const later = {
+      ...planOf(step("navigate", "Open"), step("capture_checkpoint", "Capture after the reset", {
+        checkpoint: cartFact.checkpoint, criterionIds: ["AC-1"],
+      })).scenarios[0]!,
+      id: "SC-2",
+    };
+    later.steps = later.steps.map((s, index) => ({ ...s, id: `PS-${index + 4}` }));
+    const { deps } = scoutDeps({}, () => {
+      if (kind === "busy") throw new DiscoveryPortError("busy", "No slot");
+      if (kind === "lost_reply") throw new DiscoveryPortError("invalid_result", "Lost reply");
+      return { ...found, siteWrites, route: { outcome: kind, steps: [], reason: kind === "blocked" ? "sign_in" : "no_route" } };
+    });
+    const { outcome } = await run({
+      deps, plan: { ...first, scenarios: [...first.scenarios, later] }, requirement: requirementWith([before, cartFact]),
+    });
+    const recorded = outcome.facts.filter((f) => f.key === "cartCount");
+    expect(recorded.map((f) => [f.checkpoint, f.affectedByRecoveryScout])).toEqual([
+      [before.checkpoint, undefined], [cartFact.checkpoint, affected],
+    ]);
+  });
+
   it("asks the user when the scout-guided replanner fails with a provider error", async () => {
     const { deps } = scoutDeps();
     const { events } = await run({

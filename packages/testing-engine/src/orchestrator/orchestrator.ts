@@ -338,7 +338,7 @@ export async function runRerunOnly(ctx: StageContext, ports: RunPorts, stages: E
 
   await ports.transition("GENERATING_REPORT");
   await started(ports, "GENERATING_REPORT");
-  const results = rerunOnlyResults(requirement, test, rerun);
+  const results = rerunOnlyResults(requirement, test, rerun, ctx.request.rerunScoutAffectedCriteria);
   await ports.saveResults(results);
   for (const r of results) {
     await ports.publish({
