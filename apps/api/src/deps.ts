@@ -17,6 +17,8 @@ export interface ApiConfig {
   privateAllowlist: string[];
   discovery?: DiscoveryAdmission;
   verifiedDiscoverySites?: boolean;
+  /** BROWSER_USE_RECOVERY=on. The API has no transport; only the worker does, and it also checks the tenant flag. */
+  recoveryAvailable?: boolean;
   /** Live sites: Browser Use may interact with the real site (the broker's inspecting egress proxy). */
   liveDiscoveryInteraction?: boolean;
   secretsKey: Buffer;

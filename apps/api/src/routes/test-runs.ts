@@ -1,5 +1,5 @@
 import { RunRepository } from "@platform/db";
-import { runAssistKey, runAssistAnswerKey, runAssistChannel, discoveryEnabled, setDiscoveryEnabled } from "@platform/event-bus";
+import { runAssistKey, runAssistAnswerKey, runAssistChannel, discoveryEnabled, setDiscoveryEnabled, recoveryEnabled, setRecoveryEnabled } from "@platform/event-bus";
 import { runScope, actorId, requireAdmin, requireUser } from "../auth/principal";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -38,28 +38,59 @@ export async function testRunRoutes(app: FastifyInstance, deps: ApiDeps): Promis
     };
   });
 
+  const rolloutState = async (tenantId: string) => {
+    const available = deps.config.discovery?.tenantIds.includes(tenantId) === true;
+    const recoveryAvailable = deps.config.recoveryAvailable === true;
+    return {
+      available,
+      enabled: available && await discoveryEnabled(deps.discoveryRollout, tenantId),
+      recovery: { available: recoveryAvailable, enabled: recoveryAvailable && await recoveryEnabled(deps.discoveryRollout, tenantId) },
+    };
+  };
+
   app.get("/v1/settings/discovery", async (req, reply) => {
     requireAdmin(req.principal);
-    const { tenantId } = req.principal;
-    const available = deps.config.discovery?.tenantIds.includes(tenantId) === true;
     reply.header("Cache-Control", "no-store");
-    return { available, enabled: available && await discoveryEnabled(deps.discoveryRollout, tenantId) };
+    return rolloutState(req.principal.tenantId);
   });
 
   app.put("/v1/settings/discovery", async (req) => {
     requireAdmin(req.principal);
     const { tenantId } = req.principal;
-    const available = deps.config.discovery?.tenantIds.includes(tenantId) === true;
-    const { enabled } = parseOr400(z.strictObject({ enabled: z.boolean() }), req.body);
-    if (enabled && !available) throw new HttpError(422, "DISCOVERY_UNAVAILABLE", "This tenant has no approved staging fixture");
-    if (!deps.discoveryRollout) throw new HttpError(503, "DISCOVERY_UNAVAILABLE", "Could not save the discovery setting");
-    try {
-      await setDiscoveryEnabled(deps.discoveryRollout, tenantId, enabled);
-    } catch {
-      throw new HttpError(503, "DISCOVERY_UNAVAILABLE", "Could not save the discovery setting");
+    const body = parseOr400(
+      z.strictObject({ enabled: z.boolean().optional(), recovery: z.strictObject({ enabled: z.boolean() }).optional() })
+        .refine((b) => b.enabled !== undefined || b.recovery !== undefined, "Send enabled or recovery"),
+      req.body,
+    );
+    const discoveryUnavailable = () => new HttpError(503, "DISCOVERY_UNAVAILABLE", "Could not save the discovery setting");
+    const recoveryUnavailable = () => new HttpError(503, "RECOVERY_UNAVAILABLE", "Could not save the recovery setting");
+    // Check everything before writing anything, so a refusal never leaves half a change.
+    if (body.enabled && deps.config.discovery?.tenantIds.includes(tenantId) !== true) {
+      throw new HttpError(422, "DISCOVERY_UNAVAILABLE", "This tenant has no approved staging fixture");
     }
-    await audit(deps, req, { action: "settings.discovery.updated", detail: { enabled } });
-    return { available, enabled };
+    if (body.recovery?.enabled && deps.config.recoveryAvailable !== true) {
+      throw new HttpError(422, "RECOVERY_UNAVAILABLE", "The recovery scout is not available on this deployment");
+    }
+    const redis = deps.discoveryRollout;
+    if (body.enabled !== undefined && !redis) throw discoveryUnavailable();
+    if (body.recovery && !redis) throw recoveryUnavailable();
+    if (body.enabled !== undefined && redis) {
+      try {
+        await setDiscoveryEnabled(redis, tenantId, body.enabled);
+      } catch {
+        throw discoveryUnavailable();
+      }
+      await audit(deps, req, { action: "settings.discovery.updated", detail: { enabled: body.enabled } });
+    }
+    if (body.recovery && redis) {
+      try {
+        await setRecoveryEnabled(redis, tenantId, body.recovery.enabled);
+      } catch {
+        throw recoveryUnavailable();
+      }
+      await audit(deps, req, { action: "settings.recovery.updated", detail: { enabled: body.recovery.enabled } });
+    }
+    return rolloutState(tenantId);
   });
 
   // Claim + retain + notify atomically: two tabs cannot both answer, and pub/sub reconnects lose no answer (2026-11-21).

@@ -19,7 +19,11 @@ export const DiscoveryCapabilitySchema = z.object({
   /** Live sites: the agent can interact with the site and submit forms with test data. */
   liveInteraction: z.boolean().optional(),
 });
-export const DiscoveryRolloutSchema = z.object({ available: z.boolean(), enabled: z.boolean() });
+export const DiscoveryRolloutSchema = z.object({
+  available: z.boolean(),
+  enabled: z.boolean(),
+  recovery: z.object({ available: z.boolean(), enabled: z.boolean() }).optional(),
+});
 
 export const DiscoveryFixturePathSchema = z.string().max(180).regex(
   /^\/(?:[a-zA-Z0-9_-][a-zA-Z0-9._~-]*(?:\/[a-zA-Z0-9_-][a-zA-Z0-9._~-]*)*\/?)?$/,
