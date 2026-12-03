@@ -22,6 +22,15 @@ def test_allowlist_and_request_target_parsing():
         assert split_target(bad) is None
 
 
+def test_finished_proxy_count_distinguishes_zero_from_a_missing_or_invalid_count():
+    from discovery_service.launcher import recovery_write_count
+
+    assert recovery_write_count('{"event":"egress.ready"}\n') is None
+    for value, expected in [(0, 0), (2, 2), (-1, None), (True, None), ('1', None)]:
+        summary = json.dumps({'event': 'egress.recovery_summary', 'siteWrites': value})
+        assert recovery_write_count(summary + '\n') == expected
+
+
 def test_forbidden_addresses_cover_metadata_loopback_and_unspecified():
     for address in ('169.254.169.254', '127.0.0.1', '::1', '0.0.0.0', 'fe80::1', '224.0.0.1'):
         assert forbidden_address(address)
@@ -102,6 +111,39 @@ def test_proxy_refuses_and_forwards(monkeypatch, capsys):
     assert reasons == {'connect_denied': 1, 'not_allowlisted': 2, 'bad_request': 1}
     assert sum(1 for e in events if e['event'] == 'egress.allowed') == 1
     assert all(set(e) <= {'event', 'reason'} for e in events)  # codes only: no hosts, paths or content
+
+
+def test_recovery_fixture_proxy_counts_only_requests_it_forwards(monkeypatch):
+    from discovery_service.egress_proxy import RecoveryWrites
+
+    async def scenario():
+        seen = []
+
+        async def upstream(reader, writer):
+            seen.append(await reader.readuntil(b'\r\n\r\n'))
+            if seen[-1].startswith(b'POST '):
+                assert await reader.readexactly(3) == b'abc'
+            writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+            await writer.drain()
+            writer.close()
+
+        up = await asyncio.start_server(upstream, '127.0.0.1', 0)
+        authority = f'localhost:{up.sockets[0].getsockname()[1]}'.encode()
+        monkeypatch.setattr(egress_proxy, 'forbidden_address', lambda address: False)
+        writes = RecoveryWrites()
+        allow = parse_allow(authority.decode())
+        proxy = await asyncio.start_server(lambda r, w: handle(r, w, allow, writes), '127.0.0.1', 0)
+        port = proxy.sockets[0].getsockname()[1]
+        async with proxy, up:
+            for method in (b'GET', b'HEAD', b'OPTIONS', b'POST'):
+                headers = b'\r\nHost: ' + authority + (b'\r\nContent-Length: 3' if method == b'POST' else b'')
+                request = method + b' http://' + authority + b'/cart HTTP/1.1' + headers + b'\r\n\r\n'
+                if method == b'POST':
+                    request += b'abc'
+                assert b' 200 ' in await _exchange(port, request)
+            assert len(seen) == 4 and writes.count == 1
+
+    asyncio.run(scenario())
 
 
 def test_proxy_mode_stays_on_an_approved_internal_target_network(tmp_path):

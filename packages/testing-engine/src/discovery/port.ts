@@ -12,7 +12,7 @@ export interface AutonomousDiscoveryPort {
 export type DiscoveryPortFailure = "busy" | "unavailable" | "invalid_result";
 
 export class DiscoveryPortError extends Error {
-  constructor(readonly failure: DiscoveryPortFailure, message: string) {
+  constructor(readonly failure: DiscoveryPortFailure, message: string, readonly notStarted = false) {
     super(message);
     this.name = "DiscoveryPortError";
   }

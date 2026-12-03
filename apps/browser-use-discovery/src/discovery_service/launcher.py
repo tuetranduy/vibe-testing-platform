@@ -241,6 +241,7 @@ def egress_proxy_args(cfg: Config, target: FixtureTarget | LiveTarget, name: str
         '--pids-limit', '64', '--memory', '128m', '--memory-swap', '128m', '--cpus', '0.5',
         '-e', f'EGRESS_ALLOW={target.host}:{target.port}', '-e', f'EGRESS_PORT={EGRESS_PORT}', '-e', 'PYTHONDONTWRITEBYTECODE=1',
         *(['-e', 'EGRESS_LOG_PAGES=0'] if recovery and target.live else []),
+        *(['-e', 'EGRESS_COUNT_RECOVERY_WRITES=1'] if recovery else []),
         *live,
         '--entrypoint', 'python', cfg.image, '-P', '-m', 'discovery_service.egress_proxy',
     ]
@@ -277,6 +278,19 @@ def count_egress(log: str) -> tuple[int, dict[str, int]]:
         if isinstance(entry, dict) and entry.get('event') == 'egress.blocked' and entry.get('reason') in REASONS:
             reasons[entry['reason']] = reasons.get(entry['reason'], 0) + 1
     return sum(reasons.values()), reasons
+
+
+def recovery_write_count(log: str) -> int | None:
+    """Only a summary emitted at proxy shutdown distinguishes zero writes from a lost count."""
+    for line in reversed(log.splitlines()):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get('event') == 'egress.recovery_summary':
+            count = record.get('siteWrites')
+            return count if type(count) is int and 0 <= count <= 2**53 - 1 else None
+    return None
 
 
 def _removed(returncode: int | None, stderr: bytes | str) -> bool:
@@ -410,6 +424,9 @@ class Session:
         self.stderr_bytes = 0
         self.peak_memory: int | None = None  # host-sampled peak of this job's agent container
         self.on_progress = on_progress
+        self.agent_started = False
+        self.proxy_write_count: int | None = None
+        self.proxy_count_collected = False
         self.redact_model = recovery_redactions(request, target, include_values=True) if isinstance(request, RecoveryRequest) else None
 
     async def _drain_stderr(self) -> None:
@@ -475,6 +492,7 @@ class Session:
 
     async def _serve(self) -> dict[str, Any] | None:
         assert self.proc and self.proc.stdout
+        self.agent_started = True
         await self._send('start', **self.start_frame())
         while True:
             try:
@@ -540,15 +558,20 @@ class Session:
             await asyncio.sleep(0.1)
         raise OSError('egress proxy did not start')
 
-    async def _egress_log(self) -> str:
+    async def _egress_log(self, *, tail: bool = False) -> str:
         try:
             proc = await asyncio.create_subprocess_exec(
-                self.cfg.docker, 'logs', self.egress_name, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                self.cfg.docker, 'logs', *(['--tail', '100'] if tail else []), self.egress_name,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             )
             out, _ = await asyncio.wait_for(proc.communicate(), 10)
         except (OSError, TimeoutError):
             return ''
-        return out.decode(errors='replace')[:2_000_000]
+        return out.decode(errors='replace')[:2_000_000] if proc.returncode == 0 else ''
+
+    @property
+    def site_writes(self) -> int | None:
+        return self.proxy_write_count if self.agent_started else 0
 
     async def run(self) -> dict[str, Any] | None:
         remaining = DEFAULT_JOB_SECONDS if self.deadline is None else max(0, self.deadline - time.monotonic())
@@ -596,6 +619,12 @@ class Session:
                 pass
         removed = await remove_container(self.cfg, self.name)
         if self.proxy_mode:
+            if isinstance(self.request, RecoveryRequest) and not self.proxy_count_collected:
+                self.proxy_count_collected = True
+                # Stop accepting requests before reading the trusted proxy's final counter.
+                code, _ = await _docker(self.cfg, 'stop', '--time', '1', self.egress_name, timeout=CLEANUP_TIMEOUT_S)
+                if code == 0:
+                    self.proxy_write_count = recovery_write_count(await self._egress_log(tail=True))
             log = await self._egress_log()
             if log:
                 self.blocked = count_egress(log)
@@ -862,24 +891,25 @@ async def recover(request: RecoveryRequest, cfg: Config, model: Any = None,
     try:
         target = recovery_target(cfg, request.startUrl, bool(request.live))
     except PolicyError:
-        return RecoveryResponse(runId=request.runId, status='BLOCKED', reason='target_not_allowed'), {'reason': 'target_not_allowed'}
+        return RecoveryResponse(runId=request.runId, status='BLOCKED', reason='target_not_allowed', siteWrites=0), {'reason': 'target_not_allowed'}
     if not await _check_network(cfg, target):
-        return RecoveryResponse(runId=request.runId, status='BLOCKED', reason='target_not_allowed'), {'reason': 'target_mode'}
+        return RecoveryResponse(runId=request.runId, status='BLOCKED', reason='target_not_allowed', siteWrites=0), {'reason': 'target_mode'}
     try:
         broker = _make_broker(model, request.model, cfg)
     except (ValueError, ImportError, RuntimeError) as e:
         diag('discovery.config_error', code=type(e).__name__)
-        return RecoveryResponse(runId=request.runId, status='BLOCKED', reason='model_not_configured'), {'reason': 'model_not_configured'}
+        return RecoveryResponse(runId=request.runId, status='BLOCKED', reason='model_not_configured', siteWrites=0), {'reason': 'model_not_configured'}
     deadline = started + float(request.timeoutSeconds or DEFAULT_RECOVERY_SECONDS)
     await asyncio.to_thread(reap_orphans, cfg)
     session = Session(cfg, request, target, broker, on_progress, deadline)
     try:
         outcome, deadline_hit = await _run_session(session, deadline)
     except asyncio.CancelledError:
-        return RecoveryResponse(runId=request.runId, status='CANCELLED', reason='cancelled'), {'reason': 'cancelled'}
+        return RecoveryResponse(runId=request.runId, status='CANCELLED', reason='cancelled', siteWrites=session.site_writes), {'reason': 'cancelled'}
     except OSError:
-        return RecoveryResponse(runId=request.runId, status='FAILED', reason='docker_unavailable'), {'reason': 'docker_unavailable'}
+        return RecoveryResponse(runId=request.runId, status='FAILED', reason='docker_unavailable', siteWrites=session.site_writes), {'reason': 'docker_unavailable'}
     response, reason = to_recovery_response(request, outcome, target)
+    response.siteWrites = session.site_writes
     if deadline_hit:
         reason = response.reason = 'hard_deadline'
     statistics = _statistics(session, broker, outcome, started,

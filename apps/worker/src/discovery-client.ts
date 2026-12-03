@@ -31,9 +31,11 @@ type JobContext = Parameters<AutonomousDiscoveryPort["discover"]>[1];
 
 /** The executor fits its requests to the limit; one over it anyway is refused here, before it is sent. */
 function recoveryRequest(input: unknown) {
-  const request = RecoveryScoutInputSchema.parse(input);
+  const parsed = RecoveryScoutInputSchema.safeParse(input);
+  if (!parsed.success) throw new DiscoveryPortError("invalid_result", "Invalid recovery request", true);
+  const request = parsed.data;
   if (Buffer.byteLength(recoveryJobLine(request), "utf8") > MAX_RECOVERY_REQUEST_BYTES) {
-    throw new DiscoveryPortError("unavailable", "The recovery request exceeds the 16 KB job limit");
+    throw new DiscoveryPortError("unavailable", "The recovery request exceeds the 16 KB job limit", true);
   }
   return request;
 }
@@ -80,7 +82,7 @@ export function createBrowserUseDiscoveryClient(launcher: string, options: Brows
         encoding: "utf8",
       }, (error, stdout) => {
         // The child error can contain raw stdout or stderr. Keep it out of worker logs.
-        if (error) reject(new DiscoveryPortError("unavailable", "Browser Use discovery launcher failed"));
+        if (error) reject(new DiscoveryPortError("unavailable", "Browser Use discovery launcher failed", child.pid === undefined));
         else resolve(stdout);
       });
       if (child.stderr && (onProgress || options.onDiagnostic)) {
@@ -180,7 +182,7 @@ export function createDiscoveryServiceClient(origin: string, token: string, opti
     let unavailableUntil = 0;
     return async (input: unknown, { signal, onProgress }: JobContext): Promise<Result> => {
       signal.throwIfAborted();
-      if (Date.now() < unavailableUntil) throw new DiscoveryPortError("unavailable", "Browser Use discovery broker is cooling down");
+      if (Date.now() < unavailableUntil) throw new DiscoveryPortError("unavailable", "Browser Use discovery broker is cooling down", true);
       const request = parse(input);
       const jobPath = `${kind.path}/${request.runId}`;
       const create = { body: JSON.stringify(request), key: `${request.runId}:${request.schemaVersion}` };
@@ -196,9 +198,10 @@ export function createDiscoveryServiceClient(origin: string, token: string, opti
           shouldCancel = response.status >= 500;
           busy = response.status === 429;
           await response.body?.cancel();
+          const refused = [400, 401, 403, 404, 413, 422].includes(response.status);
           throw busy
             ? new DiscoveryPortError("busy", "Browser Use discovery broker is busy")
-            : new DiscoveryPortError("unavailable", "Browser Use discovery job was unavailable");
+            : new DiscoveryPortError("unavailable", "Browser Use discovery job was unavailable", refused);
         }
         accepted = true;
         for (;;) {

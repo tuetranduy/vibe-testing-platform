@@ -76,8 +76,12 @@ export const TestEventSchema = z.discriminatedUnion("type", [
     scenarioId: recoveryScenarioId, stepId: z.string(), outcome: RecoveryRouteSchema.shape.outcome,
     stepCount: z.number().int().min(0).max(8), reason: RecoveryRouteSchema.shape.reason,
     statistics: DiscoveryStatisticsSchema.optional(), sessionTruncated: z.literal(true).optional(),
+    siteWrites: z.number().int().nonnegative().optional(),
   })),
-  ev("recovery.failed", z.strictObject({ scenarioId: recoveryScenarioId, stepId: z.string(), reason: DiscoveryOutcomeReasonSchema })),
+  ev("recovery.failed", z.strictObject({
+    scenarioId: recoveryScenarioId, stepId: z.string(), reason: DiscoveryOutcomeReasonSchema,
+    siteWrites: z.number().int().nonnegative().optional(),
+  })),
   ev("recovery.skipped", z.strictObject({ scenarioId: recoveryScenarioId, stepId: z.string(), reason: RecoverySkipReasonSchema })),
   ev("stage.started", StagePayload),
   ev("stage.completed", StagePayload),

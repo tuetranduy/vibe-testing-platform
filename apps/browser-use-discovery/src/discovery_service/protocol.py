@@ -580,6 +580,7 @@ class RecoveryResponse(BaseModel):
     reason: Reason | None = None
     statistics: DiscoveryStatistics | None = None
     route: RecoveryRoute | None = None
+    siteWrites: int | None = Field(default=None, strict=True, ge=0)
 
     @model_validator(mode='after')
     def _route_iff_completed(self) -> 'RecoveryResponse':

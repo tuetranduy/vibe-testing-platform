@@ -83,6 +83,8 @@ export type RecoveryRoute = z.infer<typeof RecoveryRouteSchema>;
 export const RecoveryResultSchema = z.strictObject({
   schemaVersion: version, runId,
   status: DiscoveryStatusSchema,
+  /** Non-read requests counted by the trusted proxy. Absent when the count could not be verified. */
+  siteWrites: z.number().int().nonnegative().optional(),
   reason: DiscoveryResultReasonSchema.optional(),
   statistics: DiscoveryStatisticsSchema.optional(),
   route: RecoveryRouteSchema.optional(),

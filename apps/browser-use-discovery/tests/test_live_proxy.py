@@ -184,8 +184,11 @@ def test_live_proxy_end_to_end(upstream, tmp_path, capsys):
         async def lookup(host, port):
             return ['127.0.0.1']
 
+        from discovery_service.egress_proxy import RecoveryWrites
+
+        writes = RecoveryWrites()
         proxy = LiveProxy(HOST, key, workdir=str(tmp_path / 'egress'), permitted=lambda a: True,
-                          upstream_ssl=client_ctx, upstream_port=up_port, lookup=lookup)
+                          upstream_ssl=client_ctx, upstream_port=up_port, lookup=lookup, writes=writes)
         srv = await asyncio.start_server(proxy.handle, '127.0.0.1', 0)
         port = srv.sockets[0].getsockname()[1]
         get = f'GET /catalog?page=2 HTTP/1.1\r\nHost: {HOST}\r\nSec-Fetch-Dest: document\r\n\r\n'.encode()
@@ -210,6 +213,7 @@ def test_live_proxy_end_to_end(upstream, tmp_path, capsys):
         # A name that resolves to a private address is refused before any connection.
         private = LiveProxy(HOST, key, workdir=str(tmp_path / 'egress2'), lookup=lambda h, p: asyncio.sleep(0, ['10.0.0.5']))
         resolved = await private.resolve(HOST)
+        assert writes.count == 3  # POST checkout, chunked PATCH, and POST register
         for s in (srv, up):
             s.close()
             await s.wait_closed()

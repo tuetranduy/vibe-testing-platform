@@ -28,6 +28,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import signal
 import re
 import socket
 import ssl
@@ -49,9 +50,26 @@ REASONS = (
 )
 
 
-def event(kind: str, reason: str | None = None, **fields: str) -> None:
+def event(kind: str, reason: str | None = None, **fields: str | int) -> None:
     sys.stdout.write(json.dumps({'event': kind, **({'reason': reason} if reason else {}), **fields}) + '\n')
     sys.stdout.flush()
+
+
+@dataclass
+class RecoveryWrites:
+    count: int = 0
+    closed: bool = False
+
+    def forwarded(self, method: bytes) -> bool:
+        if self.closed:
+            return False
+        if method not in (b'GET', b'HEAD', b'OPTIONS'):
+            self.count += 1
+        return True
+
+    def finish(self) -> None:
+        self.closed = True
+        event('egress.recovery_summary', siteWrites=self.count)
 
 
 def parse_allow(raw: str) -> frozenset[tuple[str, int]]:
@@ -123,7 +141,8 @@ async def refuse(writer: asyncio.StreamWriter, reason: str) -> None:
         writer.close()
 
 
-async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, allow: frozenset[tuple[str, int]]) -> None:
+async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, allow: frozenset[tuple[str, int]],
+                 writes: RecoveryWrites | None = None) -> None:
     try:
         head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), IDLE_TIMEOUT_S)
     except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError, OSError):
@@ -155,6 +174,30 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, all
             continue
     else:
         await refuse(writer, 'upstream_error')
+        return
+    if writes is not None:
+        # Relay one framed request. Forwarding raw trailing bytes could send a second, uncounted request.
+        incoming = h11.Connection(h11.SERVER, max_incomplete_event_size=MAX_HEAD_BYTES)
+        try:
+            incoming.receive_data(head)
+            request = incoming.next_event()
+            if not isinstance(request, h11.Request):
+                await refuse(writer, 'bad_request')
+                return
+            framed_headers = {name.decode('ascii'): value.decode('latin-1') for name, value in request.headers}
+            decision = request_decision(method, framed_headers, host, host)
+            if not decision.allowed or not writes.forwarded(request.method):
+                await refuse(writer, decision.reason or 'bad_request')
+                return
+            event('egress.allowed')
+            await send_request(incoming, request, reader, writer, up_writer, path.encode('latin-1'))
+            await pipe(up_reader, writer)
+        except (h11.RemoteProtocolError, h11.LocalProtocolError):
+            await refuse(writer, 'bad_request')
+        except (OSError, TimeoutError):
+            writer.close()
+        finally:
+            up_writer.close()
         return
     event('egress.allowed')
     headers = [line for line in lines[1:] if line and line.split(':', 1)[0].strip().lower() not in HOP_HEADERS]
@@ -252,6 +295,19 @@ async def relay_request_body(incoming: h11.Connection, outgoing: h11.Connection,
         raise h11.RemoteProtocolError('request body ended before its framing was complete')
 
 
+async def send_request(incoming: h11.Connection, request: h11.Request, reader: asyncio.StreamReader,
+                       writer: asyncio.StreamWriter, upstream: asyncio.StreamWriter, target: bytes) -> None:
+    outgoing = h11.Connection(h11.CLIENT)
+    kept = [(name, value) for name, value in request.headers if name.decode('ascii') not in HOP_HEADERS | {'expect'}]
+    kept.append((b'connection', b'close'))
+    upstream.write(outgoing.send(h11.Request(method=request.method, target=target, headers=kept)))
+    await upstream.drain()
+    if incoming.they_are_waiting_for_100_continue:
+        writer.write(b'HTTP/1.1 100 Continue\r\n\r\n')
+        await writer.drain()
+    await relay_request_body(incoming, outgoing, reader, upstream)
+
+
 class RateLimit:
     def __init__(self, rate: float = RATE_PER_S, burst: int = BURST, total: int = MAX_REQUESTS,
                  clock: Callable[[], float] = time.monotonic) -> None:
@@ -275,7 +331,7 @@ class LiveProxy:
     def __init__(self, target_host: str, key_pem: bytes, *, other_hosts: str = 'same-site', workdir: str = '/tmp/egress',
                  permitted: Callable[[str], bool] = public_address, upstream_ssl: ssl.SSLContext | None = None,
                  upstream_port: int = 443, lookup: Callable[[str, int], Awaitable[list[str]]] | None = None,
-                 log_pages: bool = True) -> None:
+                 log_pages: bool = True, writes: RecoveryWrites | None = None) -> None:
         if not valid_host(target_host):
             raise ValueError('EGRESS_ALLOW must name one public host')
         if other_hosts not in ('same-site', 'public', 'none'):
@@ -286,6 +342,7 @@ class LiveProxy:
         self.upstream_port = upstream_port
         self.lookup = lookup
         self.log_pages = log_pages
+        self.writes = writes
         self.limit = RateLimit()
         self.other_used = 0
         self.pages: set[str] = set()  # reported once each
@@ -400,16 +457,11 @@ class LiveProxy:
             await refuse(writer, 'upstream_error')
             return
         try:
+            if self.writes is not None and not self.writes.forwarded(request.method):
+                await refuse(writer, 'bad_request')
+                return
             event('egress.allowed')
-            outgoing = h11.Connection(h11.CLIENT)
-            kept = [(name, value) for name, value in request.headers if name.decode('ascii') not in HOP_HEADERS | {'expect'}]
-            kept.append((b'connection', b'close'))
-            up_writer.write(outgoing.send(h11.Request(method=request.method, target=request.target, headers=kept)))
-            await up_writer.drain()
-            if incoming.they_are_waiting_for_100_continue:
-                writer.write(b'HTTP/1.1 100 Continue\r\n\r\n')
-                await writer.drain()
-            await relay_request_body(incoming, outgoing, reader, up_writer)
+            await send_request(incoming, request, reader, writer, up_writer, request.target)
             if self.log_pages:
                 for page in observed_pages(request.target, headers, host, self.target_host):
                     if page not in self.pages:
@@ -439,6 +491,14 @@ class LiveProxy:
 
 async def main() -> None:
     port = int(os.environ.get('EGRESS_PORT', '3128'))
+    writes = RecoveryWrites() if os.environ.get('EGRESS_COUNT_RECOVERY_WRITES') == '1' else None
+    stopping = asyncio.Event()
+    if writes is not None:
+        def stop(counter: RecoveryWrites) -> None:
+            counter.finish()
+            stopping.set()
+
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop, writes)
     if os.environ.get('EGRESS_MODE') == 'live':
         allow = os.environ.get('EGRESS_ALLOW', '')
         host, _, allowed_port = allow.rpartition(':')
@@ -446,18 +506,19 @@ async def main() -> None:
             raise ValueError('live mode allows one host on port 443')
         proxy = LiveProxy(host.lower(), os.environ.get('EGRESS_KEY', '').encode(),
                           other_hosts=os.environ.get('EGRESS_OTHER_HOSTS', 'same-site'),
-                          log_pages=os.environ.get('EGRESS_LOG_PAGES') != '0')
+                          log_pages=os.environ.get('EGRESS_LOG_PAGES') != '0', writes=writes)
         os.environ.pop('EGRESS_KEY', None)
         server = await asyncio.start_server(proxy.handle, '0.0.0.0', port, limit=MAX_HEAD_BYTES)
-        event('egress.ready')
+    else:
+        allowed = parse_allow(os.environ.get('EGRESS_ALLOW', ''))
+        server = await asyncio.start_server(lambda r, w: handle(r, w, allowed, writes), '0.0.0.0', port, limit=MAX_HEAD_BYTES)
+    event('egress.ready')
+    if writes is not None:
+        await stopping.wait()
+        server.close()
+    else:
         async with server:
             await server.serve_forever()
-        return
-    allow = parse_allow(os.environ.get('EGRESS_ALLOW', ''))
-    server = await asyncio.start_server(lambda r, w: handle(r, w, allow), '0.0.0.0', port, limit=MAX_HEAD_BYTES)
-    event('egress.ready')
-    async with server:
-        await server.serve_forever()
 
 
 if __name__ == '__main__':

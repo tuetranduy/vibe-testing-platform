@@ -516,6 +516,7 @@ def test_recovery_scout_injects_the_session_through_the_egress_proxy(target_netw
     assert resp.status == 'COMPLETED' and resp.route is not None and resp.route.outcome == 'found', (stats, scout)
     assert scout['on_stuck_page'] and scout['before'] == '$16.00', scout
     assert scout['url'].startswith('<secret:') and start not in model.transcript
+    assert resp.siteWrites == 0  # The trusted fixture proxy confirmed a complete count.
     assert scout['jar'] == ['vtp-session', 'vtp-visible'] and scout['message'] == '10% discount applied.', scout
     assert PROMO not in model.transcript
     assert stats['cleanup'] == 'ok'

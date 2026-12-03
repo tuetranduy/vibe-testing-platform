@@ -282,7 +282,10 @@ def create_app(config: Config, secret: str, *, runner=discover, recover_runner=r
             job.task.cancel()
             await asyncio.gather(job.task, return_exceptions=True)
             if job.result is None:  # cancelled before the task entered work()
-                job.finish(job.refusal('CANCELLED', 'cancelled'))
+                cancelled = job.refusal('CANCELLED', 'cancelled')
+                if isinstance(cancelled, RecoveryResponse):
+                    cancelled.siteWrites = 0
+                job.finish(cancelled)
         if request.url.path.endswith('/events'):
             return JSONResponse({'agentSteps': job.steps}, headers={'Cache-Control': 'no-store'})
         return respond(job)
