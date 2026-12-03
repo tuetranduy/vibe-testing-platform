@@ -329,6 +329,7 @@ def test_recovery_result_polls_like_discovery_and_keys_are_per_kind():
             'result': {'schemaVersion': 'recovery.v1', 'runId': 'run_fixture', 'status': 'FAILED', 'reason': 'timeout'},
         }
         assert get(client, path + '/events').json() == {'agentSteps': 3}
+        assert post_recovery(client, {**RECOVERY, 'goal': 'A different goal for the same job'}).status_code == 409
         # The same run id as a discovery is a different job.
         assert get(client, BASE + '/run_fixture').status_code == 404
         assert post(client, INPUT).status_code == 202

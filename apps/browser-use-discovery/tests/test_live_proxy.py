@@ -105,6 +105,15 @@ def test_grounding_uses_the_pages_the_browser_opened():
     assert pages_from(log) == frozenset({'/catalog', '/cart'})
 
 
+def test_recovery_proxy_disables_other_hosts_and_page_logs():
+    key, _ = new_job_key()
+    config = Config(fixture_url='http://127.0.0.1:4599/', model='scripted', live_sites=True, live_other_hosts='public')
+    target = LiveTarget(url=f'https://{HOST}/', host=HOST, path='/')
+    args = egress_proxy_args(config, target, 'egress', 'net', 0, key, recovery=True)
+    assert 'EGRESS_OTHER_HOSTS=none' in args
+    assert 'EGRESS_LOG_PAGES=0' in args
+
+
 @pytest.fixture
 def upstream(tmp_path):
     """A TLS 'public site' on loopback, recording what it receives."""

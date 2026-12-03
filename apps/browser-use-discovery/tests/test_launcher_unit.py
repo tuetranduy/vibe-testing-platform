@@ -266,7 +266,7 @@ def test_build_recovery_task_lists_destructive_remaining_as_forbidden():
     assert len(never) == 1 and "Click 'Place order'" in never[0]
     assert 'See the total' not in never[0]
     assert 'place an order, pay, delete' in never[0]
-    assert 'Start at http://127.0.0.1:4599/cart.html.' in task
+    assert 'http://127.0.0.1:4599/cart.html' not in task
 
 
 def test_build_recovery_task_names_value_keys_not_values():
@@ -336,6 +336,25 @@ def test_recover_returns_a_found_route(tmp_path):
     assert response.statistics is not None and stats['cleanup'] == 'ok'
 
 
+def test_recovery_filters_session_and_url_from_model_requests_and_returned_routes():
+    from discovery_service.launcher import recovery_redactions, recovery_target, to_recovery_response
+
+    request = _recovery_request(startUrl='http://127.0.0.1:4599/cart.html?nonce=query-token-123', session={
+        'cookies': [{'name': 'sid', 'value': 'http-only-token-123', 'domain': '127.0.0.1', 'path': '/',
+                     'expires': -1, 'secure': False, 'httpOnly': True, 'sameSite': 'Lax'}],
+        'origins': [{'origin': 'http://127.0.0.1:4599', 'localStorage': [
+            {'name': 'cart', 'value': '{"token":"nested-storage-token-123"}'},
+        ]}],
+    })
+    target = recovery_target(Config('http://127.0.0.1:4599/', 'scripted'), request.startUrl, False)
+    sensitive = [request.startUrl, 'query-token-123', 'http-only-token-123', 'nested-storage-token-123']
+    redact = recovery_redactions(request, target)
+    outbound = redact({'messages': [{'content': ' '.join(sensitive)}]})
+    response, _ = to_recovery_response(request, _found('button ' + ' '.join(sensitive)), target)
+    assert response.route is not None
+    assert all(secret not in json.dumps(outbound) and secret not in response.line() for secret in sensitive)
+
+
 def test_recover_discards_route_matching_destructive_remaining_step(tmp_path):
     from discovery_service.launcher import recover
 
@@ -346,6 +365,18 @@ def test_recover_discards_route_matching_destructive_remaining_step(tmp_path):
         assert response.status == 'COMPLETED', control
         assert response.route is not None
         assert (response.route.outcome, response.route.reason, response.route.steps) == ('not_found', 'destructive_needed', []), control
+
+
+def test_recovery_does_not_forward_an_unrecognized_value_key():
+    from discovery_service.launcher import recovery_target, to_recovery_response
+
+    request = _recovery_request()
+    target = recovery_target(Config('http://127.0.0.1:4599/', 'scripted'), request.startUrl, False)
+    outcome = _found("textbox 'Promo'")
+    step = outcome['output']['steps'][0]
+    step.update(action='fill', valueKey='some-value-the-scout-saw')
+    response, _ = to_recovery_response(request, outcome, target)
+    assert response.status == 'PARTIAL' and response.route is None
 
 
 def test_recover_blocks_a_start_url_off_the_fixture_origin():
@@ -434,7 +465,7 @@ def test_session_injection_stays_on_the_target_host():
     navigations = [p['url'] for m, p in cdp.calls if m == 'Page.navigate']
     assert navigations == ['http://127.0.0.1:4599/robots.txt', 'http://127.0.0.1:4599/cart.html?step=1']
     sets = [p['expression'] for m, p in cdp.calls if m == 'Runtime.evaluate' and 'setItem' in p['expression']]
-    assert sets == [f'localStorage.setItem({json.dumps(chr(107) + chr(34) + "1")},{json.dumps(chr(118) + chr(39) + "</script>")})']
+    assert sets == [f'if (location.origin !== {json.dumps(cdp.origin)}) throw new Error(\'origin changed\');localStorage.setItem({json.dumps(chr(107) + chr(34) + "1")},{json.dumps(chr(118) + chr(39) + "</script>")})']
     # the storage was written only after the same-origin document had loaded (polled, not slept)
     first_set = next(i for i, (m, p) in enumerate(cdp.calls) if 'setItem' in p.get('expression', ''))
     assert [p['expression'] for m, p in cdp.calls[:first_set] if m == 'Runtime.evaluate'][-1].count('readyState')
@@ -459,7 +490,7 @@ def test_recovery_task_redacts_values_mentioned_in_the_step_text():
     start_url = 'http://127.0.0.1:4599/cart.html?code=TEA10-SECRET'
     task, sensitive = recovery_agent_inputs(start, 'http://127.0.0.1:4599', start_url, live=False)
     assert 'TEA10-SECRET' not in task
-    assert task.count('<secret:promo>') == 6  # goal, done, failed (x2), remaining, start URL
+    assert task.count('<secret:promo>') == 5  # goal, done, failed (x2), remaining
     # A value under 4 characters is replaced only where it stands alone, as Browser Use redacts it.
     assert 'orders <secret:qty> teas, not 2042' in task and 'Set quantity to <secret:qty>' in task
     assert "type_secret('promo')" in task and "type_secret('qty')" in task

@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from discovery_service.broker import Broker, BrokerRefused, is_zero_cost, make_model, make_run_model
 from discovery_service.policy import (
@@ -227,10 +227,11 @@ def docker_args(cfg: Config, target: FixtureTarget | LiveTarget, name: str, dead
 
 
 def egress_proxy_args(cfg: Config, target: FixtureTarget | LiveTarget, name: str, network: str, deadline_epoch: int,
-                      job_key: bytes | None = None) -> list[str]:
+                      job_key: bytes | None = None, *, recovery: bool = False) -> list[str]:
     """The job's target-site proxy: same image, same hardening, allowlisting only the target's host:port. Live mode
     also gets the job's interception key (ephemeral, this job only) and a small tmpfs for its minted certificates."""
-    live = ['-e', 'EGRESS_MODE=live', '-e', f'EGRESS_OTHER_HOSTS={cfg.live_other_hosts}',
+    other_hosts = 'none' if recovery else cfg.live_other_hosts
+    live = ['-e', 'EGRESS_MODE=live', '-e', f'EGRESS_OTHER_HOSTS={other_hosts}',
             '-e', f'EGRESS_KEY={job_key.decode()}', '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=8m,mode=1777'] if target.live and job_key else []
     return [
         cfg.docker, 'run', '-d', '--pull', 'never', '--name', name,
@@ -239,6 +240,7 @@ def egress_proxy_args(cfg: Config, target: FixtureTarget | LiveTarget, name: str
         '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '10001:10001',
         '--pids-limit', '64', '--memory', '128m', '--memory-swap', '128m', '--cpus', '0.5',
         '-e', f'EGRESS_ALLOW={target.host}:{target.port}', '-e', f'EGRESS_PORT={EGRESS_PORT}', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+        *(['-e', 'EGRESS_LOG_PAGES=0'] if recovery and target.live else []),
         *live,
         '--entrypoint', 'python', cfg.image, '-P', '-m', 'discovery_service.egress_proxy',
     ]
@@ -408,10 +410,11 @@ class Session:
         self.stderr_bytes = 0
         self.peak_memory: int | None = None  # host-sampled peak of this job's agent container
         self.on_progress = on_progress
+        self.redact_model = recovery_redactions(request, target, include_values=True) if isinstance(request, RecoveryRequest) else None
 
     async def _drain_stderr(self) -> None:
         assert self.proc and self.proc.stderr
-        debug = os.environ.get('DISCOVERY_DEBUG') == '1'
+        debug = not isinstance(self.request, RecoveryRequest) and os.environ.get('DISCOVERY_DEBUG') == '1'
         while chunk := await self.proc.stderr.read(65536):
             self.stderr_bytes += len(chunk)
             if debug and self.stderr_bytes < 200_000:  # local debugging only: container logs may contain page text
@@ -494,7 +497,10 @@ class Session:
                     self.violations += 1
                     continue
                 try:
-                    payload = await self.broker.handle(frame.get('payload'))
+                    payload = frame.get('payload')
+                    if self.redact_model:
+                        payload = self.redact_model(payload)
+                    payload = await self.broker.handle(payload)
                     await self._send('model_response', id=rid, payload=payload)
                 except (BrokerRefused, FrameError) as e:
                     await self._send('model_error', id=rid, message=str(e)[:120])
@@ -521,7 +527,8 @@ class Session:
         label = ['--label', f'{LABEL}=1', '--label', f'{LABEL}.deadline={deadline_epoch}']
         for args in (
             ['network', 'create', '--internal', *label, self.network],
-            egress_proxy_args(self.cfg, self.target, self.egress_name, self.network, deadline_epoch, self.job_key)[1:],
+            egress_proxy_args(self.cfg, self.target, self.egress_name, self.network, deadline_epoch, self.job_key,
+                              recovery=isinstance(self.request, RecoveryRequest))[1:],
             ['network', 'connect', self.cfg.live_egress_network if self.live else self.cfg.target_network, self.egress_name],
         ):
             code, _ = await _docker(self.cfg, *args, timeout=30)
@@ -757,6 +764,39 @@ def session_for(session: RecoverySession, target: FixtureTarget | LiveTarget) ->
     )
 
 
+def recovery_redactions(request: RecoveryRequest, target: FixtureTarget | LiveTarget, *,
+                        include_values: bool = False) -> Callable[[Any], Any]:
+    """Scrub sensitive text at the host boundary, even when an agent cell printed it or put it in its route."""
+    from browser_use.repl.session import redact_forms, secret_forms
+
+    def storage_strings(value: Any):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from storage_strings(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from storage_strings(item)
+
+    session = session_for(request.session, target)
+    # Short query values often name checkout steps and controls. The whole URL is always masked.
+    sensitive = {request.startUrl, *(value for _, value in parse_qsl(urlsplit(request.startUrl).query) if len(value) >= 8),
+                 *(c.value for c in session.cookies)}
+    for origin in session.origins:
+        for item in origin.localStorage:
+            sensitive.add(item.value)
+            try:
+                sensitive.update(storage_strings(json.loads(item.value)))
+            except (ValueError, RecursionError):
+                pass
+    values = {f'recovery-private-{i}': value for i, value in enumerate(sorted(sensitive)) if len(value) >= 4}
+    if include_values:
+        values.update({v.key: v.value for v in request.values if v.key and v.value})
+    forms = secret_forms(values)
+    return lambda data: redact_forms(data, forms)
+
+
 _QUOTES = str.maketrans({'‘': "'", '’': "'", '“': "'", '”': "'", '"': "'", '`': "'"})
 
 
@@ -795,12 +835,17 @@ def to_recovery_response(request: RecoveryRequest, outcome: dict[str, Any] | Non
     if status == 'cancelled':
         return RecoveryResponse(runId=run_id, status='CANCELLED', reason='cancelled'), 'cancelled'
     if status == 'completed':
-        route = sanitize_route(outcome.get('output'), target.path, live=target.live)
+        raw = recovery_redactions(request, target)(outcome.get('output'))
+        route = sanitize_route(raw, live=target.live)
         if route is None or (route.outcome == 'found' and outcome.get('success') is False):
             return RecoveryResponse(runId=run_id, status='PARTIAL', reason='no_valid_candidates'), 'no_valid_candidates'
         if route.outcome == 'found' and needs_destructive_step(route, request.remaining):
             # The scout never performs a destructive step; a route through one is not a way past the stuck step.
             route = RecoveryRoute(outcome='not_found', reason='destructive_needed')
+        keys = {value.key for value in request.values}
+        if any(step.valueKey is not None and (step.action not in ('fill', 'select') or step.valueKey not in keys)
+               for step in route.steps):
+            return RecoveryResponse(runId=run_id, status='PARTIAL', reason='no_valid_candidates'), 'no_valid_candidates'
         return RecoveryResponse(runId=run_id, status='COMPLETED', reason='ok', route=route), 'ok'
     if status == 'timeout':  # like discovery: only COMPLETED carries a route
         return RecoveryResponse(runId=run_id, status='PARTIAL', reason='timeout'), 'timeout'

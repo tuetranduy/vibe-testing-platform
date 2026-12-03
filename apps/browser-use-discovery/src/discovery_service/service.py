@@ -8,9 +8,10 @@ clock-skew window, which turns a replayed request into ``401``.
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import hmac
+import json
 import os
 import re
 import subprocess
@@ -67,24 +68,47 @@ class NonceCache:
 
 @dataclass
 class Job:
-    request: DiscoveryRequest | RecoveryRequest
+    request: DiscoveryRequest | RecoveryRequest | None
     steps: int = 0
     task: asyncio.Task | None = None
     result: DiscoveryResponse | RecoveryResponse | None = None
     finished_at: float = 0
+    run_id: str = field(init=False)
+    recovery_fingerprint: bytes | None = field(init=False, default=None)
+
+    def __post_init__(self) -> None:
+        assert self.request is not None
+        self.run_id = self.request.runId
+        if isinstance(self.request, RecoveryRequest):
+            self.recovery_fingerprint = self._fingerprint(self.request)
+
+    @staticmethod
+    def _fingerprint(request: RecoveryRequest) -> bytes:
+        canonical = json.dumps(request.model_dump(mode='json'), sort_keys=True, separators=(',', ':'))
+        digest = hashlib.sha256(canonical.encode())
+        if request.model is not None:  # JSON serialization masks SecretStr.
+            digest.update(b'\0' + request.model.apiKey.get_secret_value().encode())
+        return digest.digest()
+
+    def matches(self, request: DiscoveryRequest | RecoveryRequest) -> bool:
+        if isinstance(request, RecoveryRequest):
+            return self.recovery_fingerprint == self._fingerprint(request)
+        return self.request == request
 
     @property
     def kind(self) -> str:
-        return 'recovery' if isinstance(self.request, RecoveryRequest) else 'discovery'
+        return 'recovery' if self.recovery_fingerprint is not None else 'discovery'
 
     def refusal(self, status: str, reason: str) -> DiscoveryResponse | RecoveryResponse:
         cls = RecoveryResponse if self.kind == 'recovery' else DiscoveryResponse
-        return cls(runId=self.request.runId, status=status, reason=reason)
+        return cls(runId=self.run_id, status=status, reason=reason)
 
     def progress(self, steps: int) -> None:
         self.steps = steps
 
     def finish(self, result: DiscoveryResponse | RecoveryResponse) -> None:
+        if self.kind == 'recovery':
+            self.request = None  # Polling and idempotent retries need the result and fingerprint only.
         self.result = result
         self.finished_at = time.monotonic()
 
@@ -144,6 +168,7 @@ def create_app(config: Config, secret: str, *, runner=discover, recover_runner=r
     async def work(job: Job) -> None:
         try:
             run = recover_runner if job.kind == 'recovery' else runner
+            assert job.request is not None
             result, stats = await run(job.request, config, on_progress=job.progress)
             if isinstance(stats, dict) and stats.get('cleanup') == 'failed':
                 cleanup['failures'] += 1
@@ -188,7 +213,7 @@ def create_app(config: Config, secret: str, *, runner=discover, recover_runner=r
         return JSONResponse({'status': 'ready', **capacity()})
 
     def respond(job: Job, status: int = 200) -> JSONResponse:
-        data = {'jobId': job.request.runId, 'agentSteps': job.steps}
+        data = {'jobId': job.run_id, 'agentSteps': job.steps}
         if job.result is not None:
             data['result'] = job.result.wire()
         return JSONResponse(data, status_code=status, headers={'Cache-Control': 'no-store'})
@@ -232,7 +257,7 @@ def create_app(config: Config, secret: str, *, runner=discover, recover_runner=r
         slot = f'{"recovery" if recovering else "discovery"}:{job_request.runId}'
         existing = jobs.get(slot)
         if existing:
-            return respond(existing, 202) if existing.request == job_request else JSONResponse({}, 409)
+            return respond(existing, 202) if existing.matches(job_request) else JSONResponse({}, 409)
         if len(jobs) >= JOB_LIMIT or sum(1 for job in jobs.values() if job.result is None) >= slots:
             return JSONResponse({}, 429)
         job = jobs[slot] = Job(job_request)

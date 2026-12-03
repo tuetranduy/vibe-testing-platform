@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
@@ -387,7 +387,7 @@ def parse_request(raw: bytes) -> DiscoveryRequest:
 # --- recovery scout (recovery.v1) ---------------------------------------------------------------------------------------
 # Mirrors packages/contracts/src/recovery.ts.
 
-RECOVERY_VERSION = 'recovery.v1'
+RECOVERY_VERSION: Literal['recovery.v1'] = 'recovery.v1'
 MAX_SESSION_BYTES = 12 * 1024
 MAX_ROUTE_STEPS = 8
 _FIXTURE_PATH = r'^/(?:[a-zA-Z0-9_-][a-zA-Z0-9._~-]*(?:/[a-zA-Z0-9_-][a-zA-Z0-9._~-]*)*/?)?$'
@@ -520,10 +520,10 @@ def _opt_text(value: Any, limit: int, minimum: int) -> str | None:
     return text if len(text) >= minimum and not _INJECTION.search(text) else None
 
 
-def sanitize_route(raw: Any, start_path: str, *, live: bool) -> RecoveryRoute | None:
+def sanitize_route(raw: Any, *, live: bool) -> RecoveryRoute | None:
     """Untrusted agent output -> a bounded route, never repaired by guessing. None when it is unusable: an unknown
     outcome, or a ``found`` route with no steps, more than 8, or any step that is invalid or unsafe (a partial
-    route would misreport where it ends). ``start_path`` is unused by steps; reserved for the caller's context."""
+    route would misreport where it ends)."""
     if isinstance(raw, BaseModel):
         raw = raw.model_dump()
     if isinstance(raw, dict) and isinstance(raw.get('route'), dict):
@@ -551,11 +551,10 @@ def sanitize_route(raw: Any, start_path: str, *, live: bool) -> RecoveryRoute | 
                     ' '.join(filter(None, [control, option])), live):
                 return None
             steps.append(RouteStep(action=item['action'], control=control, valueKey=value_key, option=option, path=path))
-    reason = raw.get('reason')
+    raw_reason = raw.get('reason')
+    reason: RouteReason | None = None
     if outcome != 'found':
-        reason = reason if reason in _ROUTE_REASONS else 'no_route'
-    else:
-        reason = None  # a found route carries no reason
+        reason = cast(RouteReason, raw_reason) if isinstance(raw_reason, str) and raw_reason in _ROUTE_REASONS else 'no_route'
     return RecoveryRoute(
         outcome=outcome, steps=steps, reached=_opt_text(raw.get('reached'), 300, 3), reason=reason,
         note=_opt_text(raw.get('note'), 300, 3),

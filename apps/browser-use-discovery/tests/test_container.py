@@ -395,7 +395,8 @@ PROMO = 'TEA10'  # a recorded value: it must reach the page, never the model
 SCOUT_CELL = r'''
 import json
 info = page_info()
-out = {'url': info.get('url'), 'tabs': [t.get('url') for t in list_tabs(include_chrome=False)]}
+out = {'url': info.get('url'), 'on_stuck_page': info.get('url') == EXPECTED_START,
+       'tab_matches': [t.get('url') == EXPECTED_START for t in list_tabs(include_chrome=False)]}
 out['before'] = js("return document.getElementById('cart-total').textContent")
 out['rows'] = js("return document.querySelectorAll('#cart-table tbody tr').length")
 out['visible'] = js("return document.cookie")
@@ -417,9 +418,10 @@ class ScriptedScout(ScriptedModel):
     """A recovery agent: one cell that reads what the session injection left in its tab and fills the promo code
     with type_secret, then finish with the given route. Records every message it was sent."""
 
-    def __init__(self, route: dict) -> None:
+    def __init__(self, route: dict, start_url: str = RECOVERY_START) -> None:
         super().__init__()
         self.route, self.transcript = route, ''
+        self.start_url = start_url
 
     def _respond(self, messages, info):
         from pydantic_ai.messages import ModelMessagesTypeAdapter
@@ -430,7 +432,8 @@ class ScriptedScout(ScriptedModel):
         self.transcript += ModelMessagesTypeAdapter.dump_json(messages).decode()
         returns = _tool_returns(messages)
         if not returns:
-            return ModelResponse(parts=[ToolCallPart('python', {'code': SCOUT_CELL})])
+            cell = SCOUT_CELL.replace('EXPECTED_START', repr(self.start_url))
+            return ModelResponse(parts=[ToolCallPart('python', {'code': cell})])
         self.observations['scout'] = _last_json_line(returns[0], 'SCOUT ') or {'raw': returns[0][-1500:]}
         names = {t.name for t in info.output_tools}
         tool = 'finish' if 'finish' in names else next(iter(names), 'finish')
@@ -476,7 +479,8 @@ def test_recovery_scout_continues_with_the_injected_session():
     assert [(s.action, s.control, s.valueKey) for s in resp.route.steps] == [
         ('fill', "textbox 'Promo code'", 'promo'), ('click', "button 'Apply'", None)]
     # The agent starts in the tab the session was injected into, on the stuck page (query kept).
-    assert scout['url'] == RECOVERY_START and scout['tabs'] == [RECOVERY_START], scout
+    assert scout['on_stuck_page'] and scout['tab_matches'] == [True], scout
+    assert scout['url'].startswith('<secret:') and RECOVERY_START not in model.transcript
     assert scout['rows'] == 1 and scout['before'] == '$16.00'  # the injected localStorage cart
     assert scout['visible'] == 'vtp-visible=v1'  # the HttpOnly cookie is set but hidden from page script
     assert scout['jar'] == ['vtp-session', 'vtp-visible']  # only the target host's cookies were injected
@@ -504,12 +508,14 @@ def test_recovery_scout_route_through_a_destructive_step_is_discarded():
 def test_recovery_scout_injects_the_session_through_the_egress_proxy(target_network):
     from discovery_service.launcher import recover
 
-    model = ScriptedScout(ROUTE)
+    start = PROXY_FIXTURE + 'cart.html?step=promo'
+    model = ScriptedScout(ROUTE, start)
     resp, stats = asyncio.run(recover(recovery_req('it-recovery-proxy', origin=PROXY_FIXTURE.rstrip('/')),
                                       proxy_cfg(target_network), model=model))
     scout = model.observations.get('scout')
     assert resp.status == 'COMPLETED' and resp.route is not None and resp.route.outcome == 'found', (stats, scout)
-    assert scout['url'] == PROXY_FIXTURE + 'cart.html?step=promo' and scout['before'] == '$16.00', scout
+    assert scout['on_stuck_page'] and scout['before'] == '$16.00', scout
+    assert scout['url'].startswith('<secret:') and start not in model.transcript
     assert scout['jar'] == ['vtp-session', 'vtp-visible'] and scout['message'] == '10% discount applied.', scout
     assert PROMO not in model.transcript
     assert stats['cleanup'] == 'ok'

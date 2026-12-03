@@ -279,11 +279,16 @@ RECOVERY_TASK = 'You are continuing a functional test'
 
 
 def _task(messages: list[ModelMessage]) -> str:
-    """The prompt that names the start URL, from the task's own first line on."""
+    """The discovery or recovery prompt, from the task's own first line on."""
     for m in messages:
         for p in getattr(m, 'parts', []):
-            if isinstance(p, UserPromptPart) and isinstance(p.content, str) and _START.search(p.content):
-                return p.content[max(p.content.find(RECOVERY_TASK), 0):]
+            if isinstance(p, UserPromptPart) and isinstance(p.content, str):
+                start = p.content.find(RECOVERY_TASK)
+                discovery = _START.search(p.content)
+                if start != -1 and (discovery is None or start < discovery.start()):
+                    return p.content[start:]
+                if discovery:
+                    return p.content
     return ''
 
 

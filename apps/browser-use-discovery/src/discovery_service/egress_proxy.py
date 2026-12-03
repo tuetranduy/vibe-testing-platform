@@ -274,7 +274,8 @@ class LiveProxy:
 
     def __init__(self, target_host: str, key_pem: bytes, *, other_hosts: str = 'same-site', workdir: str = '/tmp/egress',
                  permitted: Callable[[str], bool] = public_address, upstream_ssl: ssl.SSLContext | None = None,
-                 upstream_port: int = 443, lookup: Callable[[str, int], Awaitable[list[str]]] | None = None) -> None:
+                 upstream_port: int = 443, lookup: Callable[[str, int], Awaitable[list[str]]] | None = None,
+                 log_pages: bool = True) -> None:
         if not valid_host(target_host):
             raise ValueError('EGRESS_ALLOW must name one public host')
         if other_hosts not in ('same-site', 'public', 'none'):
@@ -284,6 +285,7 @@ class LiveProxy:
         self.upstream_ssl = upstream_ssl or ssl.create_default_context()
         self.upstream_port = upstream_port
         self.lookup = lookup
+        self.log_pages = log_pages
         self.limit = RateLimit()
         self.other_used = 0
         self.pages: set[str] = set()  # reported once each
@@ -408,10 +410,11 @@ class LiveProxy:
                 writer.write(b'HTTP/1.1 100 Continue\r\n\r\n')
                 await writer.drain()
             await relay_request_body(incoming, outgoing, reader, up_writer)
-            for page in observed_pages(request.target, headers, host, self.target_host):
-                if page not in self.pages:
-                    self.pages.add(page)
-                    event('egress.page', path=page)
+            if self.log_pages:
+                for page in observed_pages(request.target, headers, host, self.target_host):
+                    if page not in self.pages:
+                        self.pages.add(page)
+                        event('egress.page', path=page)
             await pipe(up_reader, writer)
         except (h11.RemoteProtocolError, h11.LocalProtocolError):
             await refuse(writer, 'bad_request')
@@ -441,7 +444,9 @@ async def main() -> None:
         host, _, allowed_port = allow.rpartition(':')
         if allowed_port != '443':
             raise ValueError('live mode allows one host on port 443')
-        proxy = LiveProxy(host.lower(), os.environ.get('EGRESS_KEY', '').encode(), other_hosts=os.environ.get('EGRESS_OTHER_HOSTS', 'same-site'))
+        proxy = LiveProxy(host.lower(), os.environ.get('EGRESS_KEY', '').encode(),
+                          other_hosts=os.environ.get('EGRESS_OTHER_HOSTS', 'same-site'),
+                          log_pages=os.environ.get('EGRESS_LOG_PAGES') != '0')
         os.environ.pop('EGRESS_KEY', None)
         server = await asyncio.start_server(proxy.handle, '0.0.0.0', port, limit=MAX_HEAD_BYTES)
         event('egress.ready')
