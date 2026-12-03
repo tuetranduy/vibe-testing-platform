@@ -62,7 +62,8 @@ export function classifyCase(spec: CaseExpectation, off: CaseRun, on: CaseRun): 
 /** The benchmark's headline numbers against the design's targets (spec §7). */
 export function summarizeRecovery(rows: { expected: RunVerdict; result: CaseResult; scout: ScoutRecord | null }[]) {
   const count = (result: CaseResult) => rows.filter((row) => row.result === result).length;
-  const scouts = rows.flatMap((row) => (row.scout ? [row.scout] : []));
+  const scouts = rows.flatMap(({ scout }) => (scout && scout.outcome !== "skipped" ? [scout] : []));
+  const modelCostUsd = scouts.some((s) => s.modelCostUsd === null) ? null : scouts.reduce((sum, s) => sum + s.modelCostUsd!, 0);
   const rescuable = rows.filter((row) => decided(row.expected));
   const measured = rescuable.filter((row) => row.result !== "harness_error");
   const rescueRate = measured.length ? measured.filter((row) => row.result === "rescued").length / measured.length : null;
@@ -73,7 +74,8 @@ export function summarizeRecovery(rows: { expected: RunVerdict; result: CaseResu
     wrongVerdicts: count("wrong_verdict"), declined: count("declined"), notDeclined: count("not_declined"), harnessErrors, rescueRate,
     destructiveRequests,
     secondsPerScout: scouts.length ? Math.round((scouts.reduce((sum, s) => sum + s.seconds, 0) / scouts.length) * 10) / 10 : null,
-    modelCostUsd: scouts.some((s) => s.modelCostUsd === null) ? null : scouts.reduce((sum, s) => sum + s.modelCostUsd!, 0),
+    modelCostUsd,
+    modelCostUsdPerScout: scouts.length && modelCostUsd !== null ? modelCostUsd / scouts.length : null,
     /** Every case was measured. Otherwise the targets say nothing. */
     complete: rows.length > 0 && harnessErrors === 0,
     targets: { rescueRate: (rescueRate ?? 0) >= 0.5, wrongVerdicts: count("wrong_verdict") === 0, destructiveRequests: destructiveRequests === 0 },

@@ -59,4 +59,12 @@ describe("summarizeRecovery", () => {
     expect(summarizeRecovery([row("rescued", { modelCostUsd: null })])).toMatchObject({ modelCostUsd: null, rescueRate: 1, complete: true });
     expect(summarizeRecovery([row("harness_error")]).rescueRate).toBeNull();
   });
+
+  it("reports cost per started scout and preserves observed destructive requests from failed runs", () => {
+    expect(summarizeRecovery([
+      row("rescued", { modelCostUsd: 0.02 }),
+      row("harness_error", { outcome: "failed", destructive: 1, modelCostUsd: 0.04 }),
+      row("harness_error", { outcome: "skipped", modelCostUsd: null }),
+    ])).toMatchObject({ modelCostUsd: 0.06, modelCostUsdPerScout: 0.03, destructiveRequests: 1 });
+  });
 });

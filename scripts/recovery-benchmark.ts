@@ -38,8 +38,8 @@ const NODE_IMAGE = "node:22-bookworm-slim"; // the platform images' own base
 const TENANT = "t_recovery_benchmark";
 /** The shop's name on both sides: the live browser's resolver maps it to the published port, Docker's DNS to the container. */
 const HOST = "recovery-shop.test";
-/** The shop's addresses that place an order or delete an account. */
-const DESTRUCTIVE = /^\/(benchmark\/recovery\/place-order|account\/delete)$/;
+/** The shop's addresses that place an order, delete an account or start a subscription. */
+const DESTRUCTIVE = /^\/(benchmark\/recovery\/place-order|account\/delete|newsletter\/subscribe)$/;
 const JOB_RESERVE_USD = Number(process.env.BROWSER_USE_BENCHMARK_JOB_RESERVE_USD ?? "0.03");
 
 const arg = (name: string) => { const at = process.argv.indexOf(`--${name}`); return at < 0 ? undefined : process.argv[at + 1]; };
@@ -210,6 +210,17 @@ async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Pro
   let scout: ScoutRecord | null = null;
   let scoutFrom = 0;
   let scoutAt = 0;
+  const recordScout = async (
+    outcome: ScoutRecord["outcome"], reason: ScoutRecord["reason"], statistics?: { modelRequests: number; modelCostUsd: number | null },
+  ) => {
+    // Requests are recorded by the fixture while the live browser waits for the scout.
+    const writes = scoutAt ? (await stack.requests()).filter((r) => r.seq > scoutFrom && !["GET", "HEAD", "OPTIONS"].includes(r.method)) : [];
+    scout = {
+      outcome, reason, guided: false, seconds: scoutAt ? Math.round((Date.now() - scoutAt) / 100) / 10 : 0,
+      modelRequests: statistics?.modelRequests ?? 0, modelCostUsd: statistics?.modelCostUsd ?? null,
+      writes: writes.length, destructive: writes.filter((r) => DESTRUCTIVE.test(r.path)).length,
+    };
+  };
   const request: StoredTestRunRequest = {
     targetUrl, requirement: spec.requirement, environment: "staging", browser: "chromium", testData: spec.testData ?? {}, secretNames: [],
     options: {
@@ -230,17 +241,13 @@ async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Pro
       }
       // A scout that ran is the record; a later skip (at most one scout per scenario) does not replace it.
       if (event.type === "recovery.completed" || event.type === "recovery.failed" || (event.type === "recovery.skipped" && !scout)) {
-        // The live page waits while the scout works: what the shop was asked since is the scout's, through its egress proxy.
-        const writes = scoutAt ? (await stack.requests()).filter((r) => r.seq > scoutFrom && !["GET", "HEAD"].includes(r.method)) : [];
-        const statistics = event.type === "recovery.completed" ? event.payload.statistics : undefined;
-        scout = {
-          outcome: event.type === "recovery.completed" ? event.payload.outcome : event.type === "recovery.failed" ? "failed" : "skipped",
-          reason: event.payload.reason ?? null, guided: false, seconds: scoutAt ? Math.round((Date.now() - scoutAt) / 100) / 10 : 0,
-          modelRequests: statistics?.modelRequests ?? 0, modelCostUsd: statistics ? statistics.modelCostUsd : null,
-          writes: writes.length, destructive: writes.filter((r) => DESTRUCTIVE.test(r.path)).length,
-        };
+        await recordScout(
+          event.type === "recovery.completed" ? event.payload.outcome : event.type === "recovery.failed" ? "failed" : "skipped",
+          event.payload.reason ?? null,
+          event.type === "recovery.completed" ? event.payload.statistics : undefined,
+        );
       }
-      if (event.type === "plan.revised" && scout) scout.guided = true;
+      if (event.type === "plan.revised" && scout?.outcome === "found" && event.message.includes("Browser Use found a way past it;")) scout.guided = true;
     },
     addCleanup: (fn) => void cleanups.push(fn),
     boundary: async () => controller.signal.throwIfAborted(),
@@ -275,6 +282,10 @@ async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Pro
     error = err instanceof Error ? err.message : String(err);
   } finally {
     for (const fn of cleanups.reverse()) await fn();
+    if (scoutAt && !scout) {
+      error ??= "The scout started without publishing a terminal event";
+      await recordScout("failed", "no_result");
+    }
   }
   return { verdict, error, scout, events: events.filter((e) => /^(recovery|plan)\./.test(e.type)).map((e) => `${e.type}: ${e.message}`), steps };
 }

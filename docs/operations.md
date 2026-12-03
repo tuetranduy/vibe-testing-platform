@@ -28,13 +28,14 @@ its own sandbox container. Its route guides the replanner; the run's own browser
 
 ### Before any tenant gets it
 
-Two things must come first. Neither has been done yet:
+Keep tenant recovery disabled until the shared-session verdict bug is resolved, the security review passes and a
+hosted-model benchmark meets the targets below.
 
 1. **A security review.** It must look at:
-   - The signed-in session (cookies and localStorage for the target host, HttpOnly session tokens included) is copied
-     into the scout's sandbox. The agent could print those values to the hosted model.
-   - A site that stores a plain password in browser storage would expose it the same way.
-   - A password is withheld as a whole word, so a short one inside a longer value can still cross.
+   - The sandbox receives the target host's cookies, including HttpOnly tokens, and the target origin's localStorage.
+     Review how the broker masks known values in model requests and how it handles short, derived or encoded values.
+   - Review sites that store plaintext credentials and the treatment of short passwords embedded in longer text.
+   - Verify that logs and events keep URLs, session contents and fill values out.
 2. **A hosted-model benchmark.** It costs money and needs approval:
 
    ```bash
@@ -61,8 +62,8 @@ Two things must come first. Neither has been done yet:
 
 - At most two scouts per run, and one per scenario.
 - No scout on a page the job service refuses (for example `?f[a]=1`, or an encoded path) or in a hash-routed app.
-- **The scout acts on the site with the run's session, so what it changes on the server stays changed.** In the benchmark an
-  item it put in the cart was counted with the run's own, and a correct site was reported as **FAILED**.
+- **Shared-session writes block tenant rollout.** In the `second-cart-item` benchmark, the scout's item was counted with
+  the run's own, and a correct site was reported as **FAILED**.
 - A site that gives out a new session token on the scout's request signs the run's own browser out; the step then stays stuck.
 
 ## Topology
