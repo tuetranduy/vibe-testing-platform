@@ -28,12 +28,12 @@ its own sandbox container. Its route guides the replanner; the run's own browser
 
 ### Before any tenant gets it
 
-Keep tenant recovery disabled until the shared-session verdict bug is resolved, the security review passes and a
-hosted-model benchmark meets the targets below.
+Keep tenant recovery disabled until the security review passes and a hosted-model benchmark meets the targets below.
 
 1. **A security review.** It must look at:
    - The sandbox receives the target host's cookies, including HttpOnly tokens, and the target origin's localStorage.
      Review how the broker masks known values in model requests and how it handles short, derived or encoded values.
+     Resolve the known collision between a submitted fill key and an internal session redaction label.
    - Review sites that store plaintext credentials and the treatment of short passwords embedded in longer text.
    - Verify that logs and events keep URLs, session contents and fill values out.
 2. **A hosted-model benchmark.** It costs money and needs approval:
@@ -42,8 +42,9 @@ hosted-model benchmark meets the targets below.
    BROWSER_USE_BENCHMARK_ENV_FILE=/path/to/discovery.env BROWSER_USE_BENCHMARK_MAX_COST_USD=1 pnpm tsx scripts/recovery-benchmark.ts
    ```
 
-   Targets: at least half of the rescuable cases rescued, no wrong verdicts, no destructive requests. The scripted run
-   (`--scripted`, no key, no cost) only proves the path, and it already misses the second target (see the limits below).
+   The targets are at least half of the rescuable cases rescued, zero wrong verdicts and zero destructive requests.
+   The scripted run rescued 3 of 8 cases (37.5%) with zero wrong verdicts and zero destructive requests.
+   It falls short of the rescue target. The `second-cart-item` case now ends INCONCLUSIVE.
 
 ### Turning it on
 
@@ -62,8 +63,10 @@ hosted-model benchmark meets the targets below.
 
 - At most two scouts per run, and one per scenario.
 - No scout on a page the job service refuses (for example `?f[a]=1`, or an encoded path) or in a hash-routed app.
-- **Shared-session writes block tenant rollout.** In the `second-cart-item` benchmark, the scout's item was counted with
-  the run's own, and a correct site was reported as **FAILED**.
+- **Possible shared-session writes make affected criteria INCONCLUSIVE.** The egress proxy counts requests other than
+  GET, HEAD or OPTIONS. A positive count or a missing count for a possibly started scout affects evidence captured
+  afterwards, including later scenarios whose account state cannot be established. Earlier evidence keeps its status.
+  Bundled fixtures lack a proxy count, and writes triggered by GET are outside the count.
 - A site that gives out a new session token on the scout's request signs the run's own browser out; the step then stays stuck.
 
 ## Topology

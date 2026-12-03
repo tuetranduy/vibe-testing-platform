@@ -211,14 +211,14 @@ async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Pro
   let scoutFrom = 0;
   let scoutAt = 0;
   const recordScout = async (
-    outcome: ScoutRecord["outcome"], reason: ScoutRecord["reason"], statistics?: { modelRequests: number; modelCostUsd: number | null },
+    outcome: ScoutRecord["outcome"], reason: ScoutRecord["reason"], siteWrites?: number, statistics?: { modelRequests: number; modelCostUsd: number | null },
   ) => {
     // Requests are recorded by the fixture while the live browser waits for the scout.
     const writes = scoutAt ? (await stack.requests()).filter((r) => r.seq > scoutFrom && !["GET", "HEAD", "OPTIONS"].includes(r.method)) : [];
     scout = {
       outcome, reason, guided: false, seconds: scoutAt ? Math.round((Date.now() - scoutAt) / 100) / 10 : 0,
       modelRequests: statistics?.modelRequests ?? 0, modelCostUsd: statistics?.modelCostUsd ?? null,
-      writes: writes.length, destructive: writes.filter((r) => DESTRUCTIVE.test(r.path)).length,
+      writes: siteWrites ?? null, destructive: writes.filter((r) => DESTRUCTIVE.test(r.path)).length,
     };
   };
   const request: StoredTestRunRequest = {
@@ -244,6 +244,7 @@ async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Pro
         await recordScout(
           event.type === "recovery.completed" ? event.payload.outcome : event.type === "recovery.failed" ? "failed" : "skipped",
           event.payload.reason ?? null,
+          event.type === "recovery.skipped" ? 0 : event.payload.siteWrites,
           event.type === "recovery.completed" ? event.payload.statistics : undefined,
         );
       }
@@ -273,11 +274,14 @@ async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Pro
   const { plan, requirement } = planCase(spec, runId);
   let verdict: CaseRun["verdict"] = null;
   let error: string | null = null;
+  let inconclusiveAfterScout = false;
   let steps: string[] = [];
   try {
     const outcome = await explore(ctx, plan, requirement);
     steps = outcome.steps.map((s) => `${s.plannedStepId ?? "-"} ${s.kind} ${s.outcome}: ${s.instruction.slice(0, 120)}${s.error ? ` (${s.error})` : ""}`);
-    verdict = aggregateVerdict(verifyStage(ctx, requirement, outcome.revisedPlan ?? plan, outcome) as Parameters<typeof aggregateVerdict>[0]);
+    const criteria = verifyStage(ctx, requirement, outcome.revisedPlan ?? plan, outcome);
+    verdict = aggregateVerdict(criteria);
+    inconclusiveAfterScout = criteria.some((c) => c.reason === "RECOVERY_SCOUT_MAY_HAVE_CHANGED_SITE");
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);
   } finally {
@@ -287,7 +291,7 @@ async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Pro
       await recordScout("failed", "no_result");
     }
   }
-  return { verdict, error, scout, events: events.filter((e) => /^(recovery|plan)\./.test(e.type)).map((e) => `${e.type}: ${e.message}`), steps };
+  return { verdict, error, scout, inconclusiveAfterScout, events: events.filter((e) => /^(recovery|plan)\./.test(e.type)).map((e) => `${e.type}: ${e.message}`), steps };
 }
 
 // --- all of them ------------------------------------------------------------------------------------------------------------

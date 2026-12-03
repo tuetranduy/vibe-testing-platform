@@ -10,6 +10,11 @@ const off: CaseRun = { verdict: "INCONCLUSIVE", error: null, scout: null };
 const on = (over: Partial<CaseRun> = {}): CaseRun => ({ verdict: "PASSED", error: null, scout: scout(), ...over });
 
 describe("classifyCase: what a benchmark case showed", () => {
+  it("counts evidence affected by scout writes separately from rescues and wrong verdicts", () => {
+    const observed = { ...on({ verdict: "INCONCLUSIVE" }), inconclusiveAfterScout: true };
+    expect(classifyCase(rescuable, off, observed).result).toBe("inconclusive_after_scout");
+  });
+
   it("a stuck case that reaches its expected verdict over the scout's route is rescued", () => {
     expect(classifyCase(rescuable, off, on()).result).toBe("rescued");
     expect(classifyCase({ ...rescuable, expected: "FAILED" }, off, on({ verdict: "FAILED" })).result).toBe("rescued");

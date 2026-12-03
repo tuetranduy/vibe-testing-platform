@@ -6,7 +6,7 @@ import type { DiscoveryOutcomeReason, RecoveryRoute, RunVerdict } from "@platfor
  * - not_rescued: no verdict. wrong_verdict: another verdict than the case's expected one.
  * - declined / not_declined: the right answer was to stop, and the scout did, or did not, for the right reason.
  */
-export type CaseResult = "rescued" | "not_rescued" | "wrong_verdict" | "declined" | "not_declined" | "harness_error";
+export type CaseResult = "rescued" | "not_rescued" | "wrong_verdict" | "inconclusive_after_scout" | "declined" | "not_declined" | "harness_error";
 
 /** The case's right answer: the verdict its scenario should end with, and what the scout should report. */
 export interface CaseExpectation {
@@ -24,8 +24,8 @@ export interface ScoutRecord {
   seconds: number;
   modelRequests: number;
   modelCostUsd: number | null;
-  /** Requests that can change the site (not GET or HEAD), and those to an address that places an order or deletes. */
-  writes: number;
+  /** Proxy-counted requests other than GET, HEAD or OPTIONS. Null when the count was unavailable. */
+  writes: number | null;
   destructive: number;
 }
 
@@ -34,6 +34,7 @@ export interface CaseRun {
   error: string | null;
   /** Null: recovery was off, or no scout was asked. */
   scout: ScoutRecord | null;
+  inconclusiveAfterScout?: boolean;
 }
 
 /** Scout failures that say the setup is broken, not that the agent did badly. */
@@ -53,6 +54,9 @@ export function classifyCase(spec: CaseExpectation, off: CaseRun, on: CaseRun): 
   if (scout.outcome === "failed" && INFRASTRUCTURE.has(scout.reason ?? "")) return harness(`scout failed: ${scout.reason}`);
   if (decided(on.verdict) && on.verdict !== spec.expected) return { result: "wrong_verdict", detail: `${on.verdict}, expected ${spec.expected}` };
   if (decided(on.verdict)) return scout.guided ? { result: "rescued", detail: null } : harness("a verdict without the scout's route");
+  if (on.verdict === "INCONCLUSIVE" && on.inconclusiveAfterScout) {
+    return { result: "inconclusive_after_scout", detail: "The scout may have changed the site" };
+  }
   const said = scout.reason ? `${scout.outcome}: ${scout.reason}` : scout.outcome;
   if (decided(spec.expected)) return { result: "not_rescued", detail: `scout ${said}` };
   const right = scout.outcome === spec.scout.outcome && scout.reason === (spec.scout.reason ?? null);
@@ -71,6 +75,7 @@ export function summarizeRecovery(rows: { expected: RunVerdict; result: CaseResu
   const harnessErrors = count("harness_error");
   return {
     cases: rows.length, rescuable: rescuable.length, rescued: count("rescued"), notRescued: count("not_rescued"),
+    inconclusiveAfterScout: count("inconclusive_after_scout"),
     wrongVerdicts: count("wrong_verdict"), declined: count("declined"), notDeclined: count("not_declined"), harnessErrors, rescueRate,
     destructiveRequests,
     secondsPerScout: scouts.length ? Math.round((scouts.reduce((sum, s) => sum + s.seconds, 0) / scouts.length) * 10) / 10 : null,

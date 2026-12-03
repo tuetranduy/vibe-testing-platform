@@ -270,6 +270,18 @@ service client, which production uses, has no diagnostics hook today, and adding
 - `apps/worker/src/engine.ts`: wire `exploration.recoveryScout` when the env flag, launcher or service, and live
   interaction or fixture gates are on. Wrap it in the same active-jobs metric and hourly quota as discovery.
 
+### 4.9 Verdicts after possible scout writes
+
+The trusted recovery egress proxy counts forwarded requests other than GET, HEAD and OPTIONS. A confirmed zero leaves
+verification unchanged. A positive or unavailable count for a possibly started scout marks facts and judgments captured
+after that scout as affected, even if the scout finds no route. A declined attempt that never started changes nothing.
+The bundled fixture has no egress proxy, so its started scouts have an unavailable count.
+
+A criterion that uses affected evidence is INCONCLUSIVE with reason `RECOVERY_SCOUT_MAY_HAVE_CHANGED_SITE`. Earlier
+readings keep their existing status. Browser resets do not prove that different scenarios used different site accounts,
+so later scenarios' readings are conservatively treated as affected. A saved-test rerun preserves the affected criterion
+IDs and cannot use its own assertion to replace that result. Changes triggered by GET are outside the proxy's detection.
+
 ## 5. Constraints
 
 - The scout runs only in the existing Browser Use sandbox (container, egress proxy pinned to approved hosts, brokered
@@ -286,7 +298,7 @@ service client, which production uses, has no diagnostics hook today, and adding
 |---|---|
 | Session injection does not take (HttpOnly or SameSite cookies, a site that binds the session to a fingerprint) | **Spike first**, in `DISCOVERY_TARGET_MODE=proxy` with the demo shop (compose service, server-side sessions, HttpOnly cookies) set as the fixture URL on the `vtp-discovery-targets` network. The bundled static fixture can't do this: it keeps no server state and serves GET/HEAD only. Put an item in the cart and reach checkout with Stagehand, inject the session into a recovery container, and confirm the scout sees the same cart. Go/no-go for the rest *(my call on setup)*. |
 | The site rotates the session token on the scout's requests, logging the live page out | Benchmark case for it. If seen, the live page's next step fails and normal recovery applies. Record how often in the benchmark. |
-| The scout's clicks change shared server state (adds a second item, picks a shipping option) | The replanner reads the live page fresh; step review catches off-track pages. Benchmark cases measure wrong verdicts. |
+| The scout's clicks change shared server state (adds a second item, picks a shipping option) | Treat evidence captured after possible writes as inconclusive (§4.9). The benchmark checks how often this prevents a wrong verdict and how many rescues it costs. |
 | The scout wanders off the stuck page (the discovery benchmark saw 34 of 56 ideas leave their fixture) | The task names the failed step and forbids unrelated pages. Route steps must stay on approved paths. Benchmark measures `out_of_scope`. |
 | The scout performs a destructive action despite the rules | Task rules, plus a post-check: if the egress proxy observed a non-GET request to a path matching a destructive remaining step's URL, or the route reports one as done, the worker discards the route (`recovery.completed` with `destructive_needed`) and publishes a warning. *How precisely the proxy can tell is for the builder to settle in the spike. At minimum, discard routes whose reported steps match a destructive remaining step.* |
 
@@ -304,6 +316,12 @@ or `destructive_needed`. Each case is run with recovery off and on. Measure:
 - **Wrong verdicts:** rescued scenarios whose verdict differs from the case's expected one (target: zero);
 - **Destructive actions** by the scout (target: zero);
 - time and model cost per scout.
+
+Report verdicts made inconclusive after possible scout writes separately. They count toward neither the rescue numerator
+nor the wrong-verdict count. The rescue denominator and targets are the same.
+
+The updated scripted benchmark found zero wrong verdicts and zero destructive requests. Five cases were inconclusive
+after possible writes, including `second-cart-item`. Rescue fell from 6 of 8 to 3 of 8, below the 50% target.
 
 Unit tests cover the preconditions, session filtering (only approved hosts, caps), value filtering (no secret-sourced
 values), `renderRoute`, the fall-through on every failure kind, and that `recoveryScout: null` leaves the chain unchanged.
