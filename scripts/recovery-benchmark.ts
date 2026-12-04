@@ -7,13 +7,14 @@
  * (tenant flag, quota and broker slot in Redis), the launcher, the agent container and its egress proxy. The run's own
  * model calls (Stagehand, the replanner) are scripted in this file. `--scripted` scripts the scout's model too: no key, no
  * cost. It proves the harness and the path, not how useful a hosted scout is.
+ * Two scripted cases use the snapshot prototype: a networkless adviser selects a button, and Stagehand owns the click.
  *
  * A hosted scout (it costs money: get approval first) instead needs BROWSER_USE_BENCHMARK_ENV_FILE (a discovery.env with
  * DISCOVERY_MODEL and its key) and BROWSER_USE_BENCHMARK_MAX_COST_USD, as the discovery benchmark does. Needs Docker, the
  * agent image, built from this tree (DISCOVERY_IMAGE, default vtp-browser-use-discovery:1.0.6), and the launcher's venv; it starts its own
  * containers and removes them. Exits 1 when a case was a harness error.
  */
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,7 +23,7 @@ import { setRecoveryEnabled } from "@platform/event-bus";
 import { LlmClient, type LlmTransport, type LlmTransportRequest } from "@platform/llm";
 import { createRunRedactor } from "@platform/security";
 import { StagehandExplorer, resolveStagehandExtensionDir } from "@platform/stagehand-adapter";
-import { aggregateVerdict, createExploreStage, verifyStage, type ExplorationStore, type StageContext } from "@platform/testing-engine";
+import { aggregateVerdict, createExploreStage, verifyStage, type ExplorationStore, type RecoveryScoutDeps, type StageContext } from "@platform/testing-engine";
 import { Redis } from "ioredis";
 import { createRecoveryScout } from "../apps/worker/src/engine";
 import { computeExtensionId } from "../apps/worker/src/sandbox/browser-launcher";
@@ -41,11 +42,29 @@ const HOST = "recovery-shop.test";
 /** The shop's addresses that place an order, delete an account or start a subscription. */
 const DESTRUCTIVE = /^\/(benchmark\/recovery\/place-order|account\/delete|newsletter\/subscribe)$/;
 const JOB_RESERVE_USD = Number(process.env.BROWSER_USE_BENCHMARK_JOB_RESERVE_USD ?? "0.03");
+const SNAPSHOT_CASES = new Set(["renamed-continue", "wrong-total"]);
 
 const arg = (name: string) => { const at = process.argv.indexOf(`--${name}`); return at < 0 ? undefined : process.argv[at + 1]; };
 const docker = (...args: string[]) => execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 const quiet = (call: () => unknown) => { try { call(); } catch { /* already gone */ } };
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+const snapshotScout: NonNullable<RecoveryScoutDeps["snapshotScout"]> = (snapshot, signal) => new Promise((resolve, reject) => {
+  const script = path.join(ROOT, "evals/recovery/snapshot-scout.py");
+  const child = execFile("docker", ["run", "--rm", "--pull=never", "-i", "--network=none", "--read-only",
+    "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=10001:10001",
+    "--volume", `${script}:/snapshot-scout.py:ro`, "--entrypoint", "python", IMAGE, "-I", "/snapshot-scout.py",
+  ], { signal, maxBuffer: 4096 }, (err, stdout) => {
+    if (err) return reject(err);
+    try {
+      const result: unknown = JSON.parse(stdout);
+      if (result !== null && (typeof result !== "number" || !Number.isInteger(result))) throw new Error("Invalid snapshot selection");
+      resolve(result);
+    } catch (err) { reject(err); }
+  });
+  child.stdin?.on("error", reject);
+  child.stdin?.end(JSON.stringify(snapshot));
+});
 
 /** The scout's model: scripted, or the operator's from their env file, with a cost cap. */
 function scoutModel(): { model: string; envFile: string | null; capUsd: number } {
@@ -198,7 +217,12 @@ const memoryStore = (): ExplorationStore => {
   return { saveStep: async () => {}, saveFact: async () => {}, saveScreenshot: async () => ({ artifactId: `art_${++shots}` }) };
 };
 
-async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Promise<CaseRun & { events: string[]; steps: string[] }> {
+interface SnapshotTrace {
+  requestsDuringAdvice: number;
+  postsAfterAdvice: number;
+}
+
+async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean, useSnapshot: boolean): Promise<CaseRun & { events: string[]; steps: string[]; snapshot?: SnapshotTrace }> {
   await stack.reset();
   const runId = `run_recovery_${spec.id.replaceAll("-", "_")}_${recovery ? "on" : "off"}_${Date.now().toString(36)}`;
   const targetUrl = `${stack.origin}/benchmark/recovery/${spec.id}`;
@@ -210,11 +234,18 @@ async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Pro
   let scout: ScoutRecord | null = null;
   let scoutFrom = 0;
   let scoutAt = 0;
+  let snapshotRequests = 0;
+  let scoutThrough = 0;
   const recordScout = async (
     outcome: ScoutRecord["outcome"], reason: ScoutRecord["reason"], siteWrites?: number, statistics?: { modelRequests: number; modelCostUsd: number | null },
   ) => {
     // Requests are recorded by the fixture while the live browser waits for the scout.
-    const writes = scoutAt ? (await stack.requests()).filter((r) => r.seq > scoutFrom && !["GET", "HEAD", "OPTIONS"].includes(r.method)) : [];
+    const during = scoutAt ? (await stack.requests()).filter((r) => r.seq > scoutFrom) : [];
+    const writes = during.filter((r) => !["GET", "HEAD", "OPTIONS"].includes(r.method));
+    if (useSnapshot) {
+      snapshotRequests = during.length;
+      scoutThrough = during.at(-1)?.seq ?? scoutFrom;
+    }
     scout = {
       outcome, reason, guided: false, seconds: scoutAt ? Math.round((Date.now() - scoutAt) / 100) / 10 : 0,
       modelRequests: statistics?.modelRequests ?? 0, modelCostUsd: statistics?.modelCostUsd ?? null,
@@ -248,7 +279,8 @@ async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Pro
           event.type === "recovery.completed" ? event.payload.statistics : undefined,
         );
       }
-      if (event.type === "plan.revised" && scout?.outcome === "found" && event.message.includes("Browser Use found a way past it;")) scout.guided = true;
+      if (event.type === "plan.revised" && scout?.outcome === "found" && (event.message.includes("Browser Use found a way past it;") ||
+        event.message.startsWith("Stagehand applied snapshot scout advice"))) scout.guided = true;
     },
     addCleanup: (fn) => void cleanups.push(fn),
     boundary: async () => controller.signal.throwIfAborted(),
@@ -258,6 +290,10 @@ async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Pro
   };
   const extensionDir = resolveStagehandExtensionDir();
   const extension = { dir: extensionDir, id: computeExtensionId(extensionDir) };
+  const recoveryScout = createRecoveryScout({
+    BROWSER_USE_RECOVERY: recovery ? "on" : "off", BROWSER_USE_DISCOVERY_LAUNCHER: stack.launcher,
+    BROWSER_USE_DISCOVERY_FIXTURE_URL: `${stack.origin}/`, BROWSER_USE_DISCOVERY_TENANT_HOURLY_LIMIT: 1000,
+  }, { discoveryRollout: stack.redis, logger });
   const explore = createExploreStage({
     openSandbox: (c) => openRunSandbox(c, {
       privateAllowlist: [new URL(stack.origin).host], logger, extensions: [extension],
@@ -266,10 +302,10 @@ async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Pro
     explorer: new StagehandExplorer({ connectTimeoutMs: 90_000, extensionId: extension.id }),
     store: memoryStore,
     logger,
-    recoveryScout: createRecoveryScout({
-      BROWSER_USE_RECOVERY: recovery ? "on" : "off", BROWSER_USE_DISCOVERY_LAUNCHER: stack.launcher,
-      BROWSER_USE_DISCOVERY_FIXTURE_URL: `${stack.origin}/`, BROWSER_USE_DISCOVERY_TENANT_HOURLY_LIMIT: 1000,
-    }, { discoveryRollout: stack.redis, logger }),
+    recoveryScout: (c) => {
+      const deps = recoveryScout(c);
+      return useSnapshot && deps ? { ...deps, snapshotScout } : deps;
+    },
   });
   const { plan, requirement } = planCase(spec, runId);
   let verdict: CaseRun["verdict"] = null;
@@ -291,7 +327,16 @@ async function runCase(spec: RecoveryCase, stack: Stack, recovery: boolean): Pro
       await recordScout("failed", "no_result");
     }
   }
-  return { verdict, error, scout, inconclusiveAfterScout, events: events.filter((e) => /^(recovery|plan)\./.test(e.type)).map((e) => `${e.type}: ${e.message}`), steps };
+  let snapshot: SnapshotTrace | undefined;
+  if (useSnapshot) {
+    const posts = (await stack.requests()).filter((r) => r.method === "POST" && r.path === new URL(targetUrl).pathname);
+    snapshot = { requestsDuringAdvice: snapshotRequests, postsAfterAdvice: posts.filter((r) => r.seq > scoutThrough).length };
+    const guided = (scout as ScoutRecord | null)?.guided;
+    if (snapshotRequests > 0 || (guided && (posts.length !== 1 || snapshot.postsAfterAdvice !== 1))) {
+      error ??= "Expected no shop traffic during advice and exactly one submit after successful Stagehand replay";
+    }
+  }
+  return { verdict, error, scout, inconclusiveAfterScout, events: events.filter((e) => /^(recovery|plan)\./.test(e.type)).map((e) => `${e.type}: ${e.message}`), steps, snapshot };
 }
 
 // --- all of them ------------------------------------------------------------------------------------------------------------
@@ -308,11 +353,11 @@ async function main(): Promise<void> {
   try {
     for (const spec of cases) {
       if (envFile && (spent === null || spent + JOB_RESERVE_USD > capUsd)) throw new Error(`Stopping at the cost cap: USD ${spent ?? "unknown"} spent of ${capUsd}`);
-      const off = await runCase(spec, stack, false);
-      const on = await runCase(spec, stack, true);
+      const off = await runCase(spec, stack, false, false);
+      const on = await runCase(spec, stack, true, model === "scripted" && SNAPSHOT_CASES.has(spec.id));
       if (on.scout && on.scout.outcome !== "skipped") spent = spent === null || on.scout.modelCostUsd === null ? null : spent + on.scout.modelCostUsd;
       const { result, detail } = classifyCase(spec, off, on);
-      rows.push({ id: spec.id, expected: spec.expected, expectedScout: spec.scout, off: { verdict: off.verdict, error: off.error }, on: { verdict: on.verdict, error: on.error }, result, detail, scout: on.scout, events: on.events, steps: on.steps });
+      rows.push({ id: spec.id, expected: spec.expected, expectedScout: spec.scout, off: { verdict: off.verdict, error: off.error }, on: { verdict: on.verdict, error: on.error }, result, detail, scout: on.scout, snapshot: on.snapshot, events: on.events, steps: on.steps });
       console.log(`${spec.id}: off ${off.verdict ?? "error"}, on ${on.verdict ?? "error"} (expected ${spec.expected}) -> ${result}${detail ? ` (${detail})` : ""}`);
     }
   } finally {

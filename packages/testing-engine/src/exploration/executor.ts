@@ -309,6 +309,8 @@ export interface RecoveryScoutDeps {
   enabled(): Promise<boolean>;
   quotaOk(): Promise<boolean>;
   model(): Promise<DiscoveryModel | null>;
+  /** Scripted prototype. An isolated adviser can select one index from the captured button labels. */
+  snapshotScout?(input: { wanted: string; buttons: readonly string[] }, signal: AbortSignal): Promise<number | null>;
 }
 
 export interface ExplorationDeps {
@@ -940,7 +942,7 @@ class ExplorationRun {
           payload: { scenarioId: scenario.id, afterStepId: planned[i - 1]?.id ?? next.id, stepCount: planned.length - i },
         });
       }
-      const step = planned[i]!;
+      let step = planned[i]!;
       this.startPlanned();
       // A model-backed wait may outlast a toast. Capture the next checkpoint's notifications as
       // soon as its preceding action succeeds, provided no other action intervenes.
@@ -967,10 +969,17 @@ class ExplorationRun {
         if (!(err instanceof Stop) || err.reason !== "COMPLETED") throw err;
         const automatic = replans < MAX_REPLANS ? await this.replan(scenario, planned, i) : null;
         const scoutedSteps = automatic ?? await this.scout(scenario, planned, i);
-        const steps = scoutedSteps ?? await this.askForHelp(scenario, planned, i);
-        if (!steps) throw err;
-        revise(steps, automatic === null);
-        continue;
+        if (scoutedSteps && !Array.isArray(scoutedSteps)) {
+          step = planned[i] = scoutedSteps;
+          this.revised.set(scenario.id, [...planned]);
+          try { review = await this.reviewAction(step, planned.slice(0, i), planned.slice(i + 1)); }
+          finally { await this.flushReview(); }
+        } else {
+          const steps = scoutedSteps ?? await this.askForHelp(scenario, planned, i);
+          if (!steps) throw err;
+          revise(steps, automatic === null);
+          continue;
+        }
       }
       if (pagePath(this.url()) !== previousPath && await refineArrival(i)) {
         await this.judgeCriteria(step, judgeAfter.get(step.id) ?? []);
@@ -1146,7 +1155,7 @@ class ExplorationRun {
    * The scout counts against the run deadline and the exploration budget. `startUrl`, `session` and `values` are never
    * published or logged; events and logs carry counts and reasons only.
    */
-  private async scout(scenario: TestScenario, planned: PlannedStep[], at: number): Promise<PlannedStep[] | null> {
+  private async scout(scenario: TestScenario, planned: PlannedStep[], at: number): Promise<PlannedStep[] | PlannedStep | null> {
     const deps = this.deps.recoveryScout;
     // Without a replanner a route could never be used.
     if (!deps || !this.replanner) return null;
@@ -1193,6 +1202,7 @@ class ExplorationRun {
       await this.ctx.publish({ type: "recovery.skipped", message: `No Browser Use scout for step ${failed.id} (${skip})`, payload: { ...event, reason: skip } });
       return null;
     }
+    if (deps.snapshotScout) return this.scoutSnapshot(event, failed, pageUrl, pending.length, deps.snapshotScout, allowanceMs);
     const model = await guarded("model", () => deps.model());
     if (!model.ok) {
       await this.ctx.publish({ type: "recovery.failed", message: `Browser Use could not look for a way past step ${failed.id} (model_not_configured)`, payload: { ...event, reason: "model_not_configured" } });
@@ -1297,6 +1307,71 @@ class ExplorationRun {
     // A literal is the requirement's own text (a search term): it may also be part of a control's name, so it is not masked.
     const masked = values.filter((v) => !fills.literalKeys.has(v.key));
     return this.replan(scenario, planned, at, false, { guidance: clean(this.redactString(renderRoute(safe, masked))), guidanceFrom: "browser_use" });
+  }
+
+  private async scoutSnapshot(
+    event: { scenarioId: string; stepId: string }, failed: PlannedStep, url: string, pendingCount: number,
+    advise: NonNullable<RecoveryScoutDeps["snapshotScout"]>, allowanceMs: number,
+  ): Promise<PlannedStep | null> {
+    const named = namedControl(failed.description);
+    // Snapshot advice applies only to an unattempted button click with no fields waiting to be retyped.
+    if (failed.kind !== "click" || named?.roles.length !== 1 || named.roles[0] !== "button" || this.typed.length > 0 ||
+      this.steps.some((s) => s.plannedStepId === failed.id && s.kind !== "observe")) return null;
+    const safeLabel = (label: string) => label.length > 0 && label.length <= 100 && !/[\p{Cc}\p{Cf}]/u.test(label) &&
+      !label.includes("[REDACTED]") && this.redactString(this.stripForScout(label)) === label;
+    if (!safeLabel(named.name)) return null;
+    const inventory = await this.readInventory();
+    if (!inventory || this.url() !== url) return null;
+    const labels = [...new Set([...inventory.forms.map((form) => form.submit), ...inventory.buttons])].filter(safeLabel);
+    const visible = await Promise.all(labels.map((label) => this.snapshotButtonAvailable(label)));
+    const buttons = labels.filter((_, index) => visible[index]);
+    this.scouted.add(event.scenarioId);
+    this.runScouts++;
+    await this.ctx.publish({ type: "recovery.started", message: `Asking the snapshot scout about step ${failed.id}`, payload: { ...event, engine: "browser_use" } });
+    const signal = AbortSignal.any([this.ctx.signal, this.input.budget, AbortSignal.timeout(allowanceMs)]);
+    const startedAt = Date.now();
+    let index;
+    try {
+      index = buttons.length ? await advise({ wanted: named.name, buttons: [...buttons] }, signal) : null;
+      signal.throwIfAborted();
+    } catch (err) {
+      this.rethrowCancelOrBudget(err);
+      await this.ctx.publish({ type: "recovery.failed", message: `Snapshot scout failed at step ${failed.id}`,
+        payload: { ...event, reason: signal.aborted ? "worker_deadline" : "broker_unavailable", siteWrites: 0 } });
+      return null;
+    }
+    const label = Number.isInteger(index) && index !== null ? buttons[index] : undefined;
+    const description = label ? `Click the ${JSON.stringify(label)} button` : failed.description;
+    const suggestion = { ...failed, description };
+    const selector = label && this.url() === url && !isDestructiveStep(suggestion) && await this.snapshotButtonAvailable(label)
+      ? await this.recorder.exactControl?.(this.page, label, ["button"]) : null;
+    let located: Located | null = null;
+    if (label && selector) {
+      const [ref, info] = await Promise.all([this.recorder.record(this.page, selector), this.recorder.describe(this.page, selector)]);
+      if (info.role === "button" && info.name === label) {
+        located = { element: { selector, description: label, method: "click", arguments: [] }, ref, info };
+      }
+    }
+    await this.ctx.publish({ type: "recovery.completed", message: located ? `Snapshot scout suggested a button for step ${failed.id}` : `Snapshot scout found no usable button for step ${failed.id}`,
+      payload: { ...event, outcome: located ? "found" : "not_found", stepCount: located ? 1 : 0, ...(!located ? { reason: "no_route" as const } : {}), siteWrites: 0,
+        statistics: { agentSteps: 0, durationMs: Date.now() - startedAt, modelRequests: 0, inputTokens: 0, outputTokens: 0, modelCostUsd: 0 } } });
+    if (!located || !label) return null;
+
+    // The worker owns the action. If dispatch may have happened, stop instead of retrying the click.
+    if (await this.click(suggestion, description, located, false, "click", { label, url }) !== "ok") throw new Stop("COMPLETED");
+    await this.ctx.publish({ type: "plan.revised", message: `Stagehand applied snapshot scout advice for step ${failed.id}`,
+      payload: { scenarioId: event.scenarioId, afterStepId: failed.id, stepCount: pendingCount } });
+    return suggestion;
+  }
+
+  private async snapshotButtonAvailable(label: string): Promise<boolean> {
+    try {
+      const button = this.page.getByRole("button", { name: label, exact: true });
+      return await button.count() === 1 && await button.isVisible() && await button.isEnabled({ timeout: 1_000 });
+    } catch (err) {
+      this.rethrowIfFatal(err);
+      return false;
+    }
   }
 
   /**
@@ -1841,8 +1916,9 @@ class ExplorationRun {
     target: Located,
     completeForm = false,
     how: "click" | "press_enter" = "click",
+    snapshot?: { label: string; url: string },
   ): Promise<Attempt> {
-    const located = how === "click" ? await this.reachable(target) : target;
+    const located = how === "click" && !snapshot ? await this.reachable(target) : target;
     await this.enforcePolicy(step, instruction, located, "act");
     if (completeForm) await this.completeRequiredFields(step, located);
     await this.retypeCleared();
@@ -1864,6 +1940,8 @@ class ExplorationRun {
     let result;
     // Whether the click opens a sign-in prompt the step did not ask for (KI-073): read before and after it.
     const signInBefore = step.kind === "login" ? null : await this.signInState();
+    if (snapshot && (this.url() !== snapshot.url || !await this.snapshotButtonAvailable(snapshot.label) ||
+      await this.recorder.exactControl?.(this.page, snapshot.label, ["button"]) !== located.element.selector)) return "final";
     const requests = this.watchRequests();
     try {
       try {

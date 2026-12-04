@@ -1,6 +1,7 @@
 import { FakeTransport, LlmClient } from "@platform/llm";
 import { createStepReviewer } from "./step-review";
 import { createReplanner } from "./replanner";
+import { INVENTORY_SCRIPT } from "../survey/inventory";
 import {
   BrowserProviderError,
   CancelledError,
@@ -3401,6 +3402,41 @@ describe("recovery scout", () => {
   };
   const ctx0 = (c: { ctx: StageContext }) => c.ctx.budgetSignal(1);
   const types = (events: EventDraft[], prefix: string[]) => events.filter((e) => prefix.some((p) => e.type.startsWith(p))).map((e) => e.type);
+
+  it.each(["selected", "ambiguous", "stale", "invalid", "destructive"])("handles %s snapshot advice without giving the scout a live session", async (mode) => {
+    const label = mode === "destructive" ? "Place order" : "Next: choose delivery";
+    const selector = "xpath=/html[1]/body[1]/button[1]";
+    const session = lost(TARGET, "Continue to delivery");
+    const storageState = vi.fn();
+    let count = 1;
+    Object.assign(session.page, {
+      evaluate: async (script: unknown) => script === INVENTORY_SCRIPT ? { title: "Private page title", buttons: [label] } : [],
+      context: () => ({ storageState }),
+      getByRole: () => ({ count: async () => count, isVisible: async () => true, isEnabled: async () => true }),
+    });
+    const recorder = fakeRecorder({ describe: () => ({ role: "button", name: label, text: label }) }).recorder;
+    recorder.exactControl = async (_page, name) => name === label ? selector : null;
+    const input = planOf(step("navigate", "Open"), step("click", "Click the 'Continue to delivery' button"),
+      step("capture_checkpoint", "Capture", { checkpoint: "after_add", criterionIds: ["AC-1"] }));
+    const snapshotScout = vi.fn(async () => {
+      if (mode === "ambiguous") count = 2;
+      if (mode === "stale") session.url += "?changed=yes";
+      return mode === "invalid" ? 99 : 0;
+    });
+    const { deps, inputs } = scoutDeps({ snapshotScout });
+    const { events, outcome } = await run({ deps, session, recorder, plan: input });
+    expect(snapshotScout).toHaveBeenCalledWith({ wanted: "Continue to delivery", buttons: [label] }, expect.any(AbortSignal));
+    expect(storageState).not.toHaveBeenCalled();
+    expect(inputs).toEqual([]);
+    expect(session.actOnCount).toBe(mode === "selected" ? 1 : 0);
+    expect(events.find((e) => e.type === "recovery.completed")?.payload).toMatchObject({
+      outcome: mode === "selected" ? "found" : "not_found", siteWrites: 0,
+    });
+    if (mode === "selected") {
+      expect(outcome.facts.find((f) => f.key === "cartCount")).toMatchObject({ value: 1 });
+      expect(outcome.facts.find((f) => f.key === "cartCount")?.affectedByRecoveryScout).toBeUndefined();
+    }
+  });
 
   it("a failed step with no replan asks the scout before the user", async () => {
     const { r, asked } = replanner();
