@@ -157,6 +157,15 @@ describe("createRealStages: report (Task 18)", () => {
   };
   const dom = [fact(before, 0), fact(after, 1), fact(title, "Added")];
 
+  it.each([1, 2])("keeps an affected cart result inconclusive on rerun, with cart count %s", async (count) => {
+    const facts = [fact(before, 0), { ...fact(after, count), affectedByRecoveryScout: true as const }, fact(title, "Wrong title")];
+    const report = await stagesWith().report(ctx, input(facts, {
+      status: "PASSED", perCriterion: { "AC-1": "PASSED" }, durationMs: 42, errorText: {}, artifactIds: [],
+    }));
+    expect(report.criteria[0]).toMatchObject({ status: "INCONCLUSIVE", reason: "RECOVERY_SCOUT_MAY_HAVE_CHANGED_SITE", verdictSource: null });
+    expect(report.criteria[1]).toMatchObject({ status: "FAIL", verdictSource: "EXPLORATION_ONLY" });
+  });
+
   it("reconciles the rerun: a confirmed PASS is PLAYWRIGHT_RERUN, a disagreeing rerun makes it INCONCLUSIVE (the interim R26 rule is gone, R35)", async () => {
     const rerun = { status: "FAILED" as const, perCriterion: { "AC-1": "ASSERTION_FAILED" as const, "AC-2": "PASSED" as const }, durationMs: 42, errorText: {}, artifactIds: ["art_1"] };
     const report = await stagesWith().report(ctx, input(dom, rerun));

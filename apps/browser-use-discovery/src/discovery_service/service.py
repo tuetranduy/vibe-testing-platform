@@ -8,9 +8,10 @@ clock-skew window, which turns a replayed request into ``401``.
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import hmac
+import json
 import os
 import re
 import subprocess
@@ -22,14 +23,19 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from discovery_service.broker import make_model
-from discovery_service.launcher import Config, diag, discover
+from discovery_service.launcher import Config, diag, discover, recover
 from discovery_service.policy import PolicyError, match_request, match_target
-from discovery_service.protocol import MAX_STDIN_BYTES, DiscoveryRequest, DiscoveryResponse, parse_request
+from discovery_service.protocol import (
+    MAX_STDIN_BYTES, DiscoveryRequest, DiscoveryResponse, RecoveryRequest, RecoveryResponse, parse_recovery_request,
+    parse_request,
+)
 
 RESULT_TTL_SECONDS = 900
 JOB_LIMIT = 128
 SIGNATURE_WINDOW_SECONDS = 60
 NONCE_LIMIT = 4096
+DISCOVERIES = '/internal/v1/discoveries'
+RECOVERIES = '/internal/v1/recoveries'
 AUTHORIZATION = re.compile(r'Bearer ([0-9]{10})\.([0-9a-f]{32})\.([0-9a-f]{64})')
 
 
@@ -62,16 +68,47 @@ class NonceCache:
 
 @dataclass
 class Job:
-    request: DiscoveryRequest
+    request: DiscoveryRequest | RecoveryRequest | None
     steps: int = 0
     task: asyncio.Task | None = None
-    result: DiscoveryResponse | None = None
+    result: DiscoveryResponse | RecoveryResponse | None = None
     finished_at: float = 0
+    run_id: str = field(init=False)
+    recovery_fingerprint: bytes | None = field(init=False, default=None)
+
+    def __post_init__(self) -> None:
+        assert self.request is not None
+        self.run_id = self.request.runId
+        if isinstance(self.request, RecoveryRequest):
+            self.recovery_fingerprint = self._fingerprint(self.request)
+
+    @staticmethod
+    def _fingerprint(request: RecoveryRequest) -> bytes:
+        canonical = json.dumps(request.model_dump(mode='json'), sort_keys=True, separators=(',', ':'))
+        digest = hashlib.sha256(canonical.encode())
+        if request.model is not None:  # JSON serialization masks SecretStr.
+            digest.update(b'\0' + request.model.apiKey.get_secret_value().encode())
+        return digest.digest()
+
+    def matches(self, request: DiscoveryRequest | RecoveryRequest) -> bool:
+        if isinstance(request, RecoveryRequest):
+            return self.recovery_fingerprint == self._fingerprint(request)
+        return self.request == request
+
+    @property
+    def kind(self) -> str:
+        return 'recovery' if self.recovery_fingerprint is not None else 'discovery'
+
+    def refusal(self, status: str, reason: str) -> DiscoveryResponse | RecoveryResponse:
+        cls = RecoveryResponse if self.kind == 'recovery' else DiscoveryResponse
+        return cls(runId=self.run_id, status=status, reason=reason)
 
     def progress(self, steps: int) -> None:
         self.steps = steps
 
-    def finish(self, result: DiscoveryResponse) -> None:
+    def finish(self, result: DiscoveryResponse | RecoveryResponse) -> None:
+        if self.kind == 'recovery':
+            self.request = None  # Polling and idempotent retries need the result and fingerprint only.
         self.result = result
         self.finished_at = time.monotonic()
 
@@ -93,7 +130,7 @@ def model_configured(spec: str) -> bool:
     return True
 
 
-def create_app(config: Config, secret: str, *, runner=discover, slots: int = 1) -> Starlette:
+def create_app(config: Config, secret: str, *, runner=discover, recover_runner=recover, slots: int = 1) -> Starlette:
     if len(secret) < 32:
         raise ValueError('DISCOVERY_SERVICE_TOKEN requires at least 32 characters')
     match_target(config.fixture_url, config.fixture_url)
@@ -130,14 +167,16 @@ def create_app(config: Config, secret: str, *, runner=discover, slots: int = 1) 
 
     async def work(job: Job) -> None:
         try:
-            result, stats = await runner(job.request, config, on_progress=job.progress)
+            run = recover_runner if job.kind == 'recovery' else runner
+            assert job.request is not None
+            result, stats = await run(job.request, config, on_progress=job.progress)
             if isinstance(stats, dict) and stats.get('cleanup') == 'failed':
                 cleanup['failures'] += 1
         except asyncio.CancelledError:
-            result = DiscoveryResponse(runId=job.request.runId, status='CANCELLED', reason='cancelled')
+            result = job.refusal('CANCELLED', 'cancelled')
         except Exception as err:
             diag('discovery.service_error', code=type(err).__name__)
-            result = DiscoveryResponse(runId=job.request.runId, status='FAILED', reason='agent_error')
+            result = job.refusal('FAILED', 'agent_error')
         job.finish(result)
 
     @asynccontextmanager
@@ -174,7 +213,7 @@ def create_app(config: Config, secret: str, *, runner=discover, slots: int = 1) 
         return JSONResponse({'status': 'ready', **capacity()})
 
     def respond(job: Job, status: int = 200) -> JSONResponse:
-        data = {'jobId': job.request.runId, 'agentSteps': job.steps}
+        data = {'jobId': job.run_id, 'agentSteps': job.steps}
         if job.result is not None:
             data['result'] = job.result.wire()
         return JSONResponse(data, status_code=status, headers={'Cache-Control': 'no-store'})
@@ -200,23 +239,28 @@ def create_app(config: Config, secret: str, *, runner=discover, slots: int = 1) 
             return raw
         if (refused := verify(request, parts, raw)) is not None:
             return refused
+        recovering = request.url.path == RECOVERIES
         try:
-            discovery = parse_request(raw)
-            match_request(config.fixture_url, config.live_sites, discovery.targetUrl, discovery.live)
-        except (ValueError, PolicyError):
+            if recovering:
+                job_request = parse_recovery_request(raw)  # kind defaults to recovery; size and one-line rules apply to the raw bytes
+            else:
+                job_request = parse_request(raw)
+                match_request(config.fixture_url, config.live_sites, job_request.targetUrl, job_request.live)
+        except (ValueError, PolicyError, RecursionError):
             return JSONResponse({}, 422)
-        if request.headers.get('idempotency-key') != f'{discovery.runId}:{discovery.schemaVersion}':
+        if request.headers.get('idempotency-key') != f'{job_request.runId}:{job_request.schemaVersion}':
             return JSONResponse({}, 400)
         now = time.monotonic()
         for key, job in list(jobs.items()):
             if job.finished_at and now - job.finished_at >= RESULT_TTL_SECONDS:
                 del jobs[key]
-        existing = jobs.get(discovery.runId)
+        slot = f'{"recovery" if recovering else "discovery"}:{job_request.runId}'
+        existing = jobs.get(slot)
         if existing:
-            return respond(existing, 202) if existing.request == discovery else JSONResponse({}, 409)
+            return respond(existing, 202) if existing.matches(job_request) else JSONResponse({}, 409)
         if len(jobs) >= JOB_LIMIT or sum(1 for job in jobs.values() if job.result is None) >= slots:
             return JSONResponse({}, 429)
-        job = jobs[discovery.runId] = Job(discovery)
+        job = jobs[slot] = Job(job_request)
         job.task = asyncio.create_task(work(job))
         return respond(job, 202)
 
@@ -231,25 +275,29 @@ def create_app(config: Config, secret: str, *, runner=discover, slots: int = 1) 
             return refused
         if raw:  # status and cancellation take no body
             return JSONResponse({}, 400)
-        job = jobs.get(request.path_params['job_id'])
+        job = jobs.get(f'{"recovery" if request.url.path.startswith(RECOVERIES) else "discovery"}:{request.path_params["job_id"]}')
         if not job or (job.finished_at and time.monotonic() - job.finished_at >= RESULT_TTL_SECONDS):
             return JSONResponse({}, 404)
         if request.method == 'DELETE' and job.task and not job.task.done() and not job.task.cancelling():
             job.task.cancel()
             await asyncio.gather(job.task, return_exceptions=True)
             if job.result is None:  # cancelled before the task entered work()
-                job.finish(DiscoveryResponse(runId=job.request.runId, status='CANCELLED', reason='cancelled'))
+                cancelled = job.refusal('CANCELLED', 'cancelled')
+                if isinstance(cancelled, RecoveryResponse):
+                    cancelled.siteWrites = 0
+                job.finish(cancelled)
         if request.url.path.endswith('/events'):
             return JSONResponse({'agentSteps': job.steps}, headers={'Cache-Control': 'no-store'})
         return respond(job)
 
-    base = '/internal/v1/discoveries'
-    return Starlette(routes=[
-        Route('/internal/health', health),
-        Route(base, submit, methods=['POST']),
-        Route(base + '/{job_id}', resource, methods=['GET', 'DELETE']),
-        Route(base + '/{job_id}/events', resource),
-    ], lifespan=lifespan)
+    routes = [Route('/internal/health', health)]
+    for base in (DISCOVERIES, RECOVERIES):
+        routes += [
+            Route(base, submit, methods=['POST']),
+            Route(base + '/{job_id}', resource, methods=['GET', 'DELETE']),
+            Route(base + '/{job_id}/events', resource),
+        ]
+    return Starlette(routes=routes, lifespan=lifespan)
 
 
 if __name__ == '__main__':

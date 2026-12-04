@@ -1,5 +1,5 @@
 import type { GeneratedTest, NormalizedRequirement } from "@platform/contracts";
-import { GeneratedTestRepository, RequirementRepository, RunRepository, SecretRepository, schema } from "@platform/db";
+import { GeneratedTestRepository, RequirementRepository, ResultRepository, RunRepository, SecretRepository, schema } from "@platform/db";
 import { TEST_TENANT_ID } from "@platform/db/testing";
 import { decryptSecret } from "@platform/security";
 import { eq } from "drizzle-orm";
@@ -81,6 +81,18 @@ describe("POST /v1/test-runs/:runId/rerun", () => {
     const test = await new GeneratedTestRepository(t.tdb.db).findByRun(runId);
     expect(test).toMatchObject({ source: "// the saved test", compiledCriteria: ["AC-1"] });
     expect(test!.id).not.toBe(`gt_${source}`);
+  });
+
+  it("copies scout-affected criteria into the saved-test rerun", async () => {
+    const source = await finishedSource();
+    await new ResultRepository(t.tdb.db).upsert(source, {
+      criterionId: "AC-1", status: "INCONCLUSIVE", reason: "RECOVERY_SCOUT_MAY_HAVE_CHANGED_SITE",
+      factRefs: [], expected: "The cart count is 1", actual: null,
+    });
+    const res = await call("POST", `/v1/test-runs/${source}/rerun`, {});
+    expect(res.statusCode).toBe(202);
+    const created = await new RunRepository(t.tdb.db).getRequired(TEST_TENANT_ID, res.json().runId);
+    expect(created.request.rerunScoutAffectedCriteria).toEqual(["AC-1"]);
   });
 
   it("needs every secret the source had, again; typed or through saved credentials", async () => {

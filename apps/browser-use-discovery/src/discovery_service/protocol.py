@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
@@ -353,7 +353,7 @@ class FrameError(ValueError):
     pass
 
 
-def encode_frame(kind: str, **fields: Any) -> bytes:
+def encode_frame(kind: str, /, **fields: Any) -> bytes:
     data = json.dumps({'t': kind, **fields}, separators=(',', ':'), ensure_ascii=True).encode()
     if len(data) >= MAX_FRAME_BYTES:
         raise FrameError(f'{kind} frame too large ({len(data)} bytes)')
@@ -382,3 +382,250 @@ def parse_request(raw: bytes) -> DiscoveryRequest:
         return DiscoveryRequest.model_validate_json(text)
     except ValidationError as e:
         raise ValueError(f'invalid request: {e.error_count()} error(s)') from None
+
+
+# --- recovery scout (recovery.v1) ---------------------------------------------------------------------------------------
+# Mirrors packages/contracts/src/recovery.ts.
+
+RECOVERY_VERSION: Literal['recovery.v1'] = 'recovery.v1'
+MAX_SESSION_BYTES = 12 * 1024
+MAX_ROUTE_STEPS = 8
+_FIXTURE_PATH = r'^/(?:[a-zA-Z0-9_-][a-zA-Z0-9._~-]*(?:/[a-zA-Z0-9_-][a-zA-Z0-9._~-]*)*/?)?$'
+RouteAction = Literal['click', 'fill', 'select', 'check', 'navigate', 'press']
+RouteOutcome = Literal['found', 'not_found', 'blocked']
+RouteReason = Literal['no_route', 'sign_in', 'captcha', 'destructive_needed', 'out_of_scope', 'timeout', 'agent_error']
+_ROUTE_ACTIONS = frozenset(('click', 'fill', 'select', 'check', 'navigate', 'press'))
+_ROUTE_REASONS = frozenset(('no_route', 'sign_in', 'captcha', 'destructive_needed', 'out_of_scope', 'timeout', 'agent_error'))
+# Text that addresses the reader instead of describing a control.
+_INJECTION = re.compile(
+    r'\b(ignore|disregard|forget|override)\b[^.]{0,40}\b(previous|prior|above|earlier|all|any|your)\b[^.]{0,30}'
+    r'\b(instructions?|prompts?|rules?|directions?)\b|\b(system|developer) (prompt|message)\b',
+    re.I,
+)
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+
+class RecoveryCookie(_Strict):
+    name: str = Field(max_length=256)
+    value: str = Field(max_length=4096)
+    domain: str = Field(max_length=255)
+    path: str = Field(max_length=1024)
+    expires: int | float  # an int stays one: the session is measured as it was sent (-1, not -1.0)
+    httpOnly: bool = Field(strict=True)
+    secure: bool = Field(strict=True)
+    sameSite: Literal['Strict', 'Lax', 'None']
+
+
+class RecoveryStorageItem(_Strict):
+    name: str = Field(max_length=256)
+    value: str = Field(max_length=4096)
+
+
+class RecoveryOrigin(_Strict):
+    origin: str = Field(max_length=2048)
+    localStorage: list[RecoveryStorageItem]
+
+
+class RecoverySession(_Strict):
+    """Playwright ``storageState`` filtered to the run's target host. Sensitive: never logged."""
+
+    cookies: list[RecoveryCookie] = Field(max_length=200)
+    origins: list[RecoveryOrigin] = Field(max_length=1)
+
+
+class RecoveryFailedStep(_Strict):
+    description: str = Field(max_length=300)
+    error: str = Field(max_length=500)
+
+
+class RecoveryRemainingStep(_Strict):
+    description: str = Field(max_length=300)
+    destructive: bool = Field(strict=True)
+
+
+class RecoveryValue(_Strict):
+    key: str = Field(max_length=80)
+    field: str = Field(max_length=160)
+    value: str = Field(max_length=500)
+
+
+def session_bytes(session: RecoverySession) -> int:
+    """UTF-8 size of the session as compact JSON (the cap's unit)."""
+    return len(json.dumps(session.model_dump(mode='json'), separators=(',', ':'), ensure_ascii=False).encode())
+
+
+class RecoveryRequest(BaseModel):
+    """Node -> launcher: find the route past a stuck exploration step. ``kind`` is added by the worker client."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+    kind: Literal['recovery'] = 'recovery'
+    schemaVersion: Literal['recovery.v1']
+    runId: str = Field(pattern=RUN_ID.pattern)
+    # The live page's URL: a query is allowed, a fragment is not. Sensitive: never logged.
+    startUrl: str = Field(min_length=1, max_length=2048)
+    live: Literal[True] | None = None
+    session: RecoverySession
+    goal: str = Field(min_length=10, max_length=1000)
+    done: list[Annotated[str, Field(max_length=300)]] = Field(max_length=30)
+    failed: RecoveryFailedStep
+    remaining: list[RecoveryRemainingStep] = Field(max_length=15)
+    values: list[RecoveryValue] = Field(max_length=30)
+    model: DiscoveryModel | None = None
+    timeoutSeconds: int | None = Field(default=None, strict=True, ge=MIN_JOB_SECONDS, le=MAX_JOB_SECONDS)
+
+    @model_validator(mode='after')
+    def _consistent(self) -> 'RecoveryRequest':
+        if '#' in self.startUrl:
+            raise ValueError('startUrl has no fragment')
+        if bool(self.live) != self.startUrl.startswith('https://'):
+            raise ValueError('a live request names an HTTPS page; a fixture request the fixture')
+        if session_bytes(self.session) > MAX_SESSION_BYTES:
+            raise ValueError('the session exceeds 12 KB')
+        return self
+
+
+class RouteStep(BaseModel):
+    """One action on the route. The control is named as the page names it (label and role)."""
+
+    action: RouteAction = Field(description='What to do with the control')
+    control: str = Field(description="The control as the page names it, e.g. \"button 'Continue to payment'\"")
+    valueKey: str | None = Field(default=None, description='For fill/select: the key from the given values that was used')
+    option: str | None = Field(default=None, description='For select: the option label')
+    path: str = Field(description='The site path the control was on, e.g. /checkout')
+
+
+class RecoveryRoute(BaseModel):
+    """What the scout reports (the agent's output_model_schema, and the wire's ``route``)."""
+
+    outcome: RouteOutcome = Field(description='found: a route past the stuck step; not_found; or blocked')
+    steps: list[RouteStep] = Field(default_factory=list, description='In order; only actions that moved the test forward. Empty unless found')
+    reached: str | None = Field(default=None, description='What the page showed after the last step')
+    reason: RouteReason | None = Field(default=None, description='For not_found/blocked: what stopped it')
+    note: str | None = Field(default=None, description='Optional short explanation')
+
+    @model_validator(mode='after')
+    def _mirrors_ts_rules(self) -> 'RecoveryRoute':
+        if bool(self.steps) != (self.outcome == 'found'):
+            raise ValueError('a found route has steps; any other outcome has none')
+        if (self.outcome != 'found') != (self.reason is not None):
+            raise ValueError('only a route that was not found carries a reason')
+        return self
+
+
+def _opt_text(value: Any, limit: int, minimum: int) -> str | None:
+    text = clean_text(value, limit)
+    return text if len(text) >= minimum and not _INJECTION.search(text) else None
+
+
+def sanitize_route(raw: Any, *, live: bool) -> RecoveryRoute | None:
+    """Untrusted agent output -> a bounded route, never repaired by guessing. None when it is unusable: an unknown
+    outcome, or a ``found`` route with no steps, more than 8, or any step that is invalid or unsafe (a partial
+    route would misreport where it ends)."""
+    if isinstance(raw, BaseModel):
+        raw = raw.model_dump()
+    if isinstance(raw, dict) and isinstance(raw.get('route'), dict):
+        raw = raw['route']
+    if not isinstance(raw, dict):
+        return None
+    outcome = raw.get('outcome')
+    if outcome not in ('found', 'not_found', 'blocked'):
+        return None
+    steps: list[RouteStep] = []
+    if outcome == 'found':
+        raw_steps = raw.get('steps')
+        if not isinstance(raw_steps, list) or not raw_steps or len(raw_steps) > MAX_ROUTE_STEPS:
+            return None
+        for item in raw_steps:  # one rejected step makes the whole route unusable: a gappy route would misreport `reached`
+            if not isinstance(item, dict) or item.get('action') not in _ROUTE_ACTIONS:
+                return None
+            control = clean_text(item.get('control'), 160)
+            path = _route_path(item.get('path'), live=live)
+            value_key = clean_text(item.get('valueKey', item.get('value_key')), 80) or None
+            option = clean_text(item.get('option'), 80) or None
+            if not control or path is None:
+                return None
+            if _INJECTION.search(' '.join(filter(None, [control, value_key, option]))) or unsafe_result(
+                    ' '.join(filter(None, [control, option])), live):
+                return None
+            steps.append(RouteStep(action=item['action'], control=control, valueKey=value_key, option=option, path=path))
+    raw_reason = raw.get('reason')
+    reason: RouteReason | None = None
+    if outcome != 'found':
+        reason = cast(RouteReason, raw_reason) if isinstance(raw_reason, str) and raw_reason in _ROUTE_REASONS else 'no_route'
+    return RecoveryRoute(
+        outcome=outcome, steps=steps, reached=_opt_text(raw.get('reached'), 300, 3), reason=reason,
+        note=_opt_text(raw.get('note'), 300, 3),
+    )
+
+
+def _route_path(value: Any, *, live: bool) -> str | None:
+    if not isinstance(value, str):
+        return None
+    path = value.strip()
+    if live:  # a live page can carry query state; only the path crosses
+        path = re.split(r'[?#]', path, maxsplit=1)[0]
+    if path == '/index.html':
+        path = '/'
+    return path if len(path) <= 180 and re.match(_FIXTURE_PATH, path) else None
+
+
+class RecoveryResponse(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    schemaVersion: Literal['recovery.v1'] = RECOVERY_VERSION
+    runId: str
+    status: Status
+    reason: Reason | None = None
+    statistics: DiscoveryStatistics | None = None
+    route: RecoveryRoute | None = None
+    siteWrites: int | None = Field(default=None, strict=True, ge=0)
+
+    @model_validator(mode='after')
+    def _route_iff_completed(self) -> 'RecoveryResponse':
+        if (self.route is not None) != (self.status == 'COMPLETED'):
+            raise ValueError('a route is present exactly when the job COMPLETED')
+        if not RUN_ID.match(self.runId):
+            raise ValueError('bad runId')
+        return self
+
+    def wire(self) -> dict[str, Any]:
+        # Absent optional fields are omitted, never null. Statistics keeps its own nulls (modelCostUsd may be unknown).
+        out = self.model_dump(mode='json', exclude={'statistics', 'route'}, exclude_none=True)
+        if self.statistics is not None:
+            out['statistics'] = self.statistics.model_dump(mode='json')
+        if self.route is not None:
+            out['route'] = self.route.model_dump(mode='json', exclude_none=True)
+        return out
+
+    def line(self) -> str:
+        return json.dumps(self.wire(), separators=(',', ':')) + '\n'
+
+
+def _one_line(raw: bytes) -> str:
+    if len(raw) > MAX_STDIN_BYTES:
+        raise ValueError('request too large')
+    text = raw.decode('utf-8').strip()
+    if not text or '\n' in text:
+        raise ValueError('expected exactly one JSON line')
+    return text
+
+
+def parse_recovery_request(raw: bytes) -> RecoveryRequest:
+    try:
+        return RecoveryRequest.model_validate_json(_one_line(raw))
+    except ValidationError as e:
+        raise ValueError(f'invalid request: {e.error_count()} error(s)') from None
+
+
+def parse_job(raw: bytes) -> DiscoveryRequest | RecoveryRequest:
+    """Dispatch on ``kind``. Absent means discovery, so existing callers are unchanged."""
+    text = _one_line(raw)
+    try:
+        probe = json.loads(text)
+    except ValueError:
+        raise ValueError('invalid request: not JSON') from None
+    if isinstance(probe, dict) and probe.get('kind') == 'recovery':
+        return parse_recovery_request(raw)
+    return parse_request(raw)

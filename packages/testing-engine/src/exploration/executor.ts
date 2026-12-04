@@ -1,3 +1,4 @@
+/// <reference lib="es2024.string" />
 import { randomBytes } from "node:crypto";
 import {
   BrowserProviderError,
@@ -27,8 +28,15 @@ import {
   type ReplanReason,
   type TestPlan,
   type TestScenario,
+  type DiscoveryModel,
+  type DiscoveryOutcomeReason,
+  MAX_DISCOVERY_SECONDS,
   type DiscoveryRoute,
+  type RecoveryScoutInput,
 } from "@platform/contracts";
+import { DiscoveryPortError } from "../discovery/port";
+import { DISCOVERY_RESULT_GRACE_S } from "../discovery/run-job";
+import { fitRecoveryRequest, isPasswordLike, isScoutablePage, renderRoute, scoutSkipReason, scoutValues, usableRoute, type RecoveryScoutPort } from "./recovery-scout";
 import { assertActionAllowed, type ActionPolicy } from "@platform/security";
 import {
   ExplorerSessionClosedError,
@@ -289,7 +297,25 @@ export interface ExplorationInput {
   discoveryRoutes?: readonly DiscoveryRoute[];
 }
 
+/**
+ * The Browser Use recovery scout, asked after the replanner and before the user when a step is stuck. `enabled` is the
+ * tenant flag (false: no scout, no event); the other async checks happen inside `scout()`.
+ */
+export interface RecoveryScoutDeps {
+  port: RecoveryScoutPort;
+  allowanceSeconds: number;
+  live: boolean;
+  reachable: boolean;
+  enabled(): Promise<boolean>;
+  quotaOk(): Promise<boolean>;
+  model(): Promise<DiscoveryModel | null>;
+  /** Scripted prototype. An isolated adviser can select one index from the captured button labels. */
+  snapshotScout?(input: { wanted: string; buttons: readonly string[] }, signal: AbortSignal): Promise<number | null>;
+}
+
 export interface ExplorationDeps {
+  /** Absent or null: a stuck step goes from the replanner straight to the user, as before. */
+  recoveryScout?: RecoveryScoutDeps | null;
   logger?: { warn?(obj: object, msg?: string): void };
   store: ExplorationStore;
   assistance?: AssistancePort | null;
@@ -449,6 +475,36 @@ interface StepDraft {
   siteError?: string;
   /** A navigate to a page on a Browser Use route (Phase C route recovery). */
   discoveryRoute?: boolean;
+}
+
+/**
+ * What the scout may know of a value typed into this field. Only a field read as an input (not a password one), select or
+ * textarea is `safe`: typing into any other element (a label, a span in one) can land in a password input. A dropdown's
+ * option is chosen, not typed, so its element can be anything. `unknown` is treated as a password.
+ */
+function scoutField(facts: FieldFacts | null, how: "fill" | "select"): "safe" | "password" | "unknown" {
+  if (!facts) return "unknown";
+  if ([facts.type, facts.name, facts.label, facts.placeholder, facts.autocomplete].some((field) => field && isPasswordLike(field))) return "password";
+  return how === "select" || ["input", "select", "textarea"].includes(facts.tag) ? "safe" : "unknown";
+}
+
+/** From this length a withheld value also counts inside a longer text; a shorter one is too likely part of something else. */
+const LONG_VALUE = 8;
+
+/**
+ * A letter or digit that continues a word. Not one of a script that puts no space between a value and the words (or
+ * particles) around it: there a value typed into a password field would never stand alone.
+ */
+const IN_WORD = String.raw`(?![\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}])[\p{L}\p{M}\p{N}]`;
+
+/** The decoded path segments and query entries of a page address. */
+function addressParts(url: string): string[] {
+  if (!URL.canParse(url)) return [];
+  const { pathname, searchParams } = new URL(url);
+  const segments = pathname.split("/").map((segment) => {
+    try { return decodeURIComponent(segment); } catch { return segment; }
+  });
+  return [...segments, ...searchParams.keys(), ...searchParams.values()];
 }
 
 /** What the generator is told about a field the recorder cannot describe. */
@@ -705,6 +761,14 @@ class ExplorationRun {
   /** Planned steps started, of every scenario: what `max` limits. */
   private plannedCount = 0;
   private assistanceCount = 0;
+  /** Scenarios that had their scout, and the scouts started this run (the scout's own limits). */
+  private readonly scouted = new Set<string>();
+  // A reset clears browser state. It cannot establish whether a changed server-side account is shared.
+  private scoutMayHaveChangedSite = false;
+  private runScouts = 0;
+  /** Only with a scout configured: the fill steps that typed into a `safe` field (`scoutField`), and the values typed into any other (true: a password input). */
+  private readonly safeFills = new Set<string>();
+  private readonly withheld = new Map<string, boolean>();
   private readonly visibleFacts: Set<string>;
   private readonly inputs: InputGenerator;
   /**
@@ -878,7 +942,7 @@ class ExplorationRun {
           payload: { scenarioId: scenario.id, afterStepId: planned[i - 1]?.id ?? next.id, stepCount: planned.length - i },
         });
       }
-      const step = planned[i]!;
+      let step = planned[i]!;
       this.startPlanned();
       // A model-backed wait may outlast a toast. Capture the next checkpoint's notifications as
       // soon as its preceding action succeeds, provided no other action intervenes.
@@ -904,10 +968,18 @@ class ExplorationRun {
       } catch (err) {
         if (!(err instanceof Stop) || err.reason !== "COMPLETED") throw err;
         const automatic = replans < MAX_REPLANS ? await this.replan(scenario, planned, i) : null;
-        const steps = automatic ?? await this.askForHelp(scenario, planned, i);
-        if (!steps) throw err;
-        revise(steps, automatic === null);
-        continue;
+        const scoutedSteps = automatic ?? await this.scout(scenario, planned, i);
+        if (scoutedSteps && !Array.isArray(scoutedSteps)) {
+          step = planned[i] = scoutedSteps;
+          this.revised.set(scenario.id, [...planned]);
+          try { review = await this.reviewAction(step, planned.slice(0, i), planned.slice(i + 1)); }
+          finally { await this.flushReview(); }
+        } else {
+          const steps = scoutedSteps ?? await this.askForHelp(scenario, planned, i);
+          if (!steps) throw err;
+          revise(steps, automatic === null);
+          continue;
+        }
       }
       if (pagePath(this.url()) !== previousPath && await refineArrival(i)) {
         await this.judgeCriteria(step, judgeAfter.get(step.id) ?? []);
@@ -994,6 +1066,344 @@ class ExplorationRun {
   }
 
   /**
+   * Every credential value this run knows, longest first: the run's secrets, and the values generated for a secret
+   * reference (the redactor is key-based and no longer masks secret values in strings).
+   */
+  private secretValues(): string[] {
+    const values = new Set<string>();
+    for (const name of this.ctx.secrets.names) {
+      const value = this.ctx.secrets.get(name);
+      if (value) values.add(value);
+    }
+    for (const key of this.secretKeys()) {
+      const value = this.generated.get(key);
+      if (value) values.add(value);
+    }
+    for (const step of this.steps) {
+      if (step.inputRef?.source === "secret" && step.generatedValue) values.add(step.generatedValue);
+    }
+    return [...values].sort((a, b) => b.length - a.length);
+  }
+
+  /** The scout's own checks fail soft: only cancellation and the end of the exploration budget stop the run. */
+  private rethrowCancelOrBudget(err: unknown): void {
+    if (this.ctx.signal.aborted) throw this.ctx.signal.reason;
+    if (err instanceof CancelledError) throw err;
+    if (this.input.budget.aborted) throw new Stop("EXPLORATION_BUDGET_EXHAUSTED");
+  }
+
+  /** Strips every credential value from free text, before any truncation could cut one in half. */
+  private stripSecrets(text: string): string {
+    let out = text;
+    for (const value of this.secretValues()) out = out.split(value).join("[REDACTED]");
+    return out;
+  }
+
+  /**
+   * `stripSecrets` for text the scout gets or wrote: also without the withheld values (the requirement and the steps can
+   * spell them out). Short withheld values match as whole words. `keep` lists withheld values to leave in.
+   */
+  private stripForScout(text: string, keep: ReadonlySet<string> = new Set()): string {
+    const secrets = new Set(this.secretValues());
+    let out = text;
+    for (const value of [...new Set([...secrets, ...[...this.withheld.keys()].filter((v) => !keep.has(v))])].sort((a, b) => b.length - a.length)) {
+      const body = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      out = secrets.has(value) || value.length >= LONG_VALUE
+        ? out.split(value).join("[REDACTED]")
+        : out.replace(new RegExp(`(?<!${IN_WORD})${body}(?!${IN_WORD})`, "gu"), "[REDACTED]");
+    }
+    return out;
+  }
+
+  /** Whether a page address carries a saved secret or a withheld value (a form sent by GET puts what was typed there). */
+  private addressLeaks(url: string): boolean {
+    const parts = addressParts(url);
+    const carries = (value: string, alone: boolean): boolean => parts.some((part) => (alone && part === value) || (value.length >= LONG_VALUE && part.includes(value)));
+    return this.secretValues().some((value) => parts.some((part) => part.includes(value))) ||
+      [...this.withheld].some(([value, password]) => carries(value, password));
+  }
+
+  /** Called after a value was typed, with the field as it was read before: marks the fill safe, or withholds its value. */
+  private async noteTyped(stepId: string, selector: string, value: string, before: FieldFacts | null, how: "fill" | "select"): Promise<void> {
+    let field = scoutField(before, how);
+    // A text input can turn into a password one when it gets the focus. Gone from the page: the first reading stands.
+    if (field === "safe" && how === "fill") {
+      const now = (await this.recorder.describeField?.(this.page, selector).catch(() => null)) ?? null;
+      if (scoutField(now, how) === "password") field = "password";
+    }
+    if (field === "safe") this.safeFills.add(stepId);
+    else this.withhold(value, field);
+  }
+
+  private withhold(value: string, field: ReturnType<typeof scoutField>): void {
+    if (field !== "safe" && value.trim()) this.withheld.set(value, field === "password" || this.withheld.get(value) === true);
+  }
+
+  /** The keys any scenario's steps or plans reference as a secret: such a key never crosses as a value, in any scenario. */
+  private secretKeys(): Set<string> {
+    const keys = new Set<string>();
+    const add = (s: { inputRef?: InputRef | null }) => { if (s.inputRef?.source === "secret") keys.add(s.inputRef.key); };
+    this.steps.forEach(add);
+    this.input.plan.scenarios.forEach((sc) => sc.steps.forEach(add));
+    this.revised.forEach((steps) => steps.forEach(add));
+    return keys;
+  }
+
+  /**
+   * After the replanner gave up and before the user is asked: a Browser Use scout looks for a way past the stuck step on
+   * the live page (Task 6). Null when there is no scout, it may not run, found nothing, or its route could not be planned.
+   * The scout counts against the run deadline and the exploration budget. `startUrl`, `session` and `values` are never
+   * published or logged; events and logs carry counts and reasons only.
+   */
+  private async scout(scenario: TestScenario, planned: PlannedStep[], at: number): Promise<PlannedStep[] | PlannedStep | null> {
+    const deps = this.deps.recoveryScout;
+    // Without a replanner a route could never be used.
+    if (!deps || !this.replanner) return null;
+    const failed = planned[at]!;
+    const event = { scenarioId: scenario.id, stepId: failed.id };
+    // A failing dependency never ends exploration; cancellation always propagates.
+    const guarded = async <T>(what: string, call: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> => {
+      try {
+        return { ok: true, value: await call() };
+      } catch (err) {
+        this.rethrowCancelOrBudget(err);
+        this.deps.logger?.warn?.({ runId: this.ctx.runId, ...event, check: what }, "recovery scout check failed");
+        return { ok: false };
+      }
+    };
+    const enabled = await guarded("enabled", () => deps.enabled());
+    if (!enabled.ok || !enabled.value) return null;
+    if (isDestructiveStep(failed) || this.pageClosed() || this.plannedCount >= this.max) return null;
+    const pending = planned.slice(at + 1);
+    const destructive = pending.filter(isDestructiveStep);
+    if (destructive.length > 15) return null;
+    const nearby = new Set(pending.filter((step) => !isDestructiveStep(step)).slice(0, 15 - destructive.length));
+    const remaining = pending.filter((step) => nearby.has(step) || isDestructiveStep(step));
+
+    const allowanceMs = deps.allowanceSeconds * 1000;
+    const hostOf = (url: string): string => { try { return new URL(url).hostname; } catch { return ""; } };
+    const pageUrl = this.url();
+    const hashAt = pageUrl.indexOf("#");
+    // A plain anchor is not part of the page's address; a client-side route is, and the scout cannot be given it.
+    const routeFragment = hashAt >= 0 && /^#[/!]/.test(pageUrl.slice(hashAt));
+    const startUrl = hashAt >= 0 ? pageUrl.slice(0, hashAt) : pageUrl;
+    const state = {
+      scouted: this.scouted, runScouts: this.runScouts, scenarioId: scenario.id, failed, allowanceMs,
+      msLeft: this.ctx.deadlineAt ? this.ctx.deadlineAt.getTime() - this.ctx.now().getTime() : Number.POSITIVE_INFINITY,
+      reachable: deps.reachable && !routeFragment && isScoutablePage(startUrl, this.ctx.request.targetUrl) && !this.addressLeaks(startUrl),
+      currentHost: hostOf(pageUrl), targetHost: hostOf(this.ctx.request.targetUrl),
+    };
+    let skip = scoutSkipReason({ ...state, quotaOk: true });
+    if (skip === null) {
+      const quota = await guarded("quota", () => deps.quotaOk());
+      if (!quota.ok || !quota.value) skip = "quota";
+    }
+    if (skip !== null) {
+      await this.ctx.publish({ type: "recovery.skipped", message: `No Browser Use scout for step ${failed.id} (${skip})`, payload: { ...event, reason: skip } });
+      return null;
+    }
+    if (deps.snapshotScout) return this.scoutSnapshot(event, failed, pageUrl, pending.length, deps.snapshotScout, allowanceMs);
+    const model = await guarded("model", () => deps.model());
+    if (!model.ok) {
+      await this.ctx.publish({ type: "recovery.failed", message: `Browser Use could not look for a way past step ${failed.id} (model_not_configured)`, payload: { ...event, reason: "model_not_configured" } });
+      return null;
+    }
+
+    // Credential values go first, then key-based redaction, then the cut: a cut could split a value the strip would miss.
+    // The cut can also split an emoji, which the job service would reject.
+    const limit = (text: string, max: number): string => {
+      const clean = this.redactString(this.stripForScout(text));
+      return (clean.length <= max ? clean : `${clean.slice(0, max - 1).trimEnd()}\u2026`).toWellFormed();
+    };
+    let storage;
+    try {
+      storage = await this.page.context().storageState();
+    } catch (err) {
+      this.rethrowCancelOrBudget(err);
+      return null;
+    }
+    const fills = this.scoutFills(planned.slice(0, at));
+    const secretKeys = [...this.secretKeys()];
+    const values = scoutValues(fills.fills, [...this.ctx.secrets.names, ...secretKeys]);
+    const reason = this.steps.findLast((s) => s.plannedStepId === failed.id && s.error)?.error ?? "The step could not be completed";
+    const goal = limit(`${scenario.title}. ${this.input.requirement.originalText}`, 1000).replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
+    // The job's own budget ends before the allowance does, so its typed timeout or partial reply arrives in time.
+    const timeoutSeconds = Math.min(MAX_DISCOVERY_SECONDS, Math.max(10, Math.floor(deps.allowanceSeconds - DISCOVERY_RESULT_GRACE_S)));
+    const { input, sessionTruncated } = fitRecoveryRequest({
+      schemaVersion: "recovery.v1",
+      // Each scout is its own job (the job service keys jobs by this id), within the contract's 128 characters.
+      runId: `${this.ctx.runId.slice(0, 125)}-r${this.runScouts + 1}`,
+      startUrl,
+      ...(deps.live ? { live: true as const } : {}),
+      goal,
+      done: planned.slice(0, at).slice(-30).map((s) => limit(s.description, 300)),
+      failed: { description: limit(failed.description, 300), error: limit(reason, 500) },
+      remaining: remaining.map((s) => ({ description: limit(s.description, 300), destructive: isDestructiveStep(s) })),
+      values,
+      ...(model.value ? { model: model.value } : {}),
+      timeoutSeconds,
+    }, storage, (text) => this.stripForScout(text) !== text);
+
+    this.scouted.add(scenario.id);
+    this.runScouts++;
+    await this.ctx.publish({ type: "recovery.started", message: `Asking Browser Use for a way past step ${failed.id}`, payload: { ...event, engine: "browser_use" } });
+    // Chromium has no sandbox idle timer, but an attached remote session does: a cheap read keeps it active (as askForHelp).
+    const keepAlive = setInterval(() => { void this.page.evaluate(() => document.readyState).catch(() => {}); }, 15_000);
+    const own = AbortSignal.timeout(allowanceMs);
+    let result;
+    try {
+      result = await deps.port.scout(input, { signal: AbortSignal.any([this.ctx.signal, this.input.budget, own]) });
+    } catch (err) {
+      const notStarted = err instanceof DiscoveryPortError && (err.failure === "busy" || err.notStarted);
+      if (!notStarted) this.scoutMayHaveChangedSite = true;
+      if (this.ctx.signal.aborted) throw this.ctx.signal.reason;
+      if (err instanceof CancelledError) throw err;
+      const failure: DiscoveryOutcomeReason = own.aborted ? "worker_deadline"
+        : err instanceof DiscoveryPortError
+          ? (err.failure === "busy" ? "broker_busy" : err.failure === "invalid_result" ? "invalid_result" : "broker_unavailable")
+          : "broker_unavailable";
+      await this.ctx.publish({ type: "recovery.failed", message: `Browser Use could not look for a way past step ${failed.id} (${failure})`,
+        payload: { ...event, reason: failure, ...(notStarted ? { siteWrites: 0 } : {}) } });
+      this.deps.logger?.warn?.({ runId: this.ctx.runId, ...event, reason: failure }, "recovery scout failed");
+      // The exploration budget ending during the scout stops the run, as it does during a replan; an engine error does not.
+      this.rethrowCancelOrBudget(err);
+      return null;
+    } finally {
+      clearInterval(keepAlive);
+    }
+    if (this.ctx.signal.aborted) throw this.ctx.signal.reason;
+    const writes = result.siteWrites === undefined ? {} : { siteWrites: result.siteWrites };
+    if (result.siteWrites !== 0) this.scoutMayHaveChangedSite = true;
+
+    const route = result.route;
+    if (result.status !== "COMPLETED" || !route) {
+      const failure: DiscoveryOutcomeReason = result.reason ?? "no_result";
+      await this.ctx.publish({ type: "recovery.failed", message: `Browser Use did not finish looking for a way past step ${failed.id} (${failure})`,
+        payload: { ...event, reason: failure, ...writes } });
+      return null;
+    }
+    await this.ctx.publish({
+      type: "recovery.completed",
+      message: route.outcome === "found" ? `Browser Use found a way past step ${failed.id} (${route.steps.length} steps)` : `Browser Use found no way past step ${failed.id}`,
+      payload: {
+        ...event, outcome: route.outcome, stepCount: route.steps.length,
+        ...(route.reason ? { reason: route.reason } : {}),
+        ...(result.statistics ? { statistics: result.statistics } : {}),
+        ...(sessionTruncated ? { sessionTruncated: true as const } : {}),
+        ...writes,
+      },
+    });
+    const usable = usableRoute(result);
+    if (!usable) return null;
+    // The route's text comes from the page: credential values are stripped from it before it is rendered and cut.
+    // A literal is plan text the replanner has, and may name a control: it stays, unless it went into a password input.
+    const literals = new Set(this.steps.flatMap((s) => (s.inputRef?.source === "literal" && !this.withheld.get(s.inputRef.key) ? [s.inputRef.key] : [])));
+    const clean = (text: string): string => this.stripForScout(text, literals);
+    const safe = {
+      ...usable,
+      steps: usable.steps.map((s) => ({ ...s, control: clean(s.control), ...(s.option ? { option: clean(s.option) } : {}) })),
+      ...(usable.reached ? { reached: clean(usable.reached) } : {}),
+    };
+    // A literal is the requirement's own text (a search term): it may also be part of a control's name, so it is not masked.
+    const masked = values.filter((v) => !fills.literalKeys.has(v.key));
+    return this.replan(scenario, planned, at, false, { guidance: clean(this.redactString(renderRoute(safe, masked))), guidanceFrom: "browser_use" });
+  }
+
+  private async scoutSnapshot(
+    event: { scenarioId: string; stepId: string }, failed: PlannedStep, url: string, pendingCount: number,
+    advise: NonNullable<RecoveryScoutDeps["snapshotScout"]>, allowanceMs: number,
+  ): Promise<PlannedStep | null> {
+    const named = namedControl(failed.description);
+    // Snapshot advice applies only to an unattempted button click with no fields waiting to be retyped.
+    if (failed.kind !== "click" || named?.roles.length !== 1 || named.roles[0] !== "button" || this.typed.length > 0 ||
+      this.steps.some((s) => s.plannedStepId === failed.id && s.kind !== "observe")) return null;
+    const safeLabel = (label: string) => label.length > 0 && label.length <= 100 && !/[\p{Cc}\p{Cf}]/u.test(label) &&
+      !label.includes("[REDACTED]") && this.redactString(this.stripForScout(label)) === label;
+    if (!safeLabel(named.name)) return null;
+    const inventory = await this.readInventory();
+    if (!inventory || this.url() !== url) return null;
+    const labels = [...new Set([...inventory.forms.map((form) => form.submit), ...inventory.buttons])].filter(safeLabel);
+    const visible = await Promise.all(labels.map((label) => this.snapshotButtonAvailable(label)));
+    const buttons = labels.filter((_, index) => visible[index]);
+    this.scouted.add(event.scenarioId);
+    this.runScouts++;
+    await this.ctx.publish({ type: "recovery.started", message: `Asking the snapshot scout about step ${failed.id}`, payload: { ...event, engine: "browser_use" } });
+    const signal = AbortSignal.any([this.ctx.signal, this.input.budget, AbortSignal.timeout(allowanceMs)]);
+    const startedAt = Date.now();
+    let index;
+    try {
+      index = buttons.length ? await advise({ wanted: named.name, buttons: [...buttons] }, signal) : null;
+      signal.throwIfAborted();
+    } catch (err) {
+      this.rethrowCancelOrBudget(err);
+      await this.ctx.publish({ type: "recovery.failed", message: `Snapshot scout failed at step ${failed.id}`,
+        payload: { ...event, reason: signal.aborted ? "worker_deadline" : "broker_unavailable", siteWrites: 0 } });
+      return null;
+    }
+    const label = Number.isInteger(index) && index !== null ? buttons[index] : undefined;
+    const description = label ? `Click the ${JSON.stringify(label)} button` : failed.description;
+    const suggestion = { ...failed, description };
+    const selector = label && this.url() === url && !isDestructiveStep(suggestion) && await this.snapshotButtonAvailable(label)
+      ? await this.recorder.exactControl?.(this.page, label, ["button"]) : null;
+    let located: Located | null = null;
+    if (label && selector) {
+      const [ref, info] = await Promise.all([this.recorder.record(this.page, selector), this.recorder.describe(this.page, selector)]);
+      if (info.role === "button" && info.name === label) {
+        located = { element: { selector, description: label, method: "click", arguments: [] }, ref, info };
+      }
+    }
+    await this.ctx.publish({ type: "recovery.completed", message: located ? `Snapshot scout suggested a button for step ${failed.id}` : `Snapshot scout found no usable button for step ${failed.id}`,
+      payload: { ...event, outcome: located ? "found" : "not_found", stepCount: located ? 1 : 0, ...(!located ? { reason: "no_route" as const } : {}), siteWrites: 0,
+        statistics: { agentSteps: 0, durationMs: Date.now() - startedAt, modelRequests: 0, inputTokens: 0, outputTokens: 0, modelCostUsd: 0 } } });
+    if (!located || !label) return null;
+
+    // The worker owns the action. If dispatch may have happened, stop instead of retrying the click.
+    if (await this.click(suggestion, description, located, false, "click", { label, url }) !== "ok") throw new Stop("COMPLETED");
+    await this.ctx.publish({ type: "plan.revised", message: `Stagehand applied snapshot scout advice for step ${failed.id}`,
+      payload: { scenarioId: event.scenarioId, afterStepId: failed.id, stepCount: pendingCount } });
+    return suggestion;
+  }
+
+  private async snapshotButtonAvailable(label: string): Promise<boolean> {
+    try {
+      const button = this.page.getByRole("button", { name: label, exact: true });
+      return await button.count() === 1 && await button.isVisible() && await button.isEnabled({ timeout: 1_000 });
+    } catch (err) {
+      this.rethrowIfFatal(err);
+      return false;
+    }
+  }
+
+  /**
+   * The fills this scenario's golden path made, with the values they typed (secrets carry no value). Not a value the
+   * scout may use: one typed into a field not known to be safe (`scoutField`), under any key, and a box the executor ticked.
+   */
+  private scoutFills(done: PlannedStep[]): { fills: Parameters<typeof scoutValues>[0]; literalKeys: Set<string> } {
+    const ids = new Set(done.map((s) => s.id));
+    const secrets = this.secretValues();
+    const withheld = [...this.withheld.keys()];
+    const leaks = (text: string): boolean => secrets.some((secret) => text.includes(secret))
+      || withheld.some((value) => text === value || (value.length >= LONG_VALUE && text.includes(value)));
+    const fills: Parameters<typeof scoutValues>[0] = [];
+    const literalKeys = new Set<string>();
+    for (const step of this.steps) {
+      const ref = step.inputRef;
+      if (step.kind !== "fill" || step.outcome !== "SUCCESS" || !step.onGoldenPath || !ref || !step.plannedStepId || !ids.has(step.plannedStepId)) continue;
+      // Credential values are stripped from the field before it is cut to 160 characters.
+      const field = this.stripForScout(step.instruction.replace(/^By name: /, "")).slice(0, 160);
+      if (ref.source === "secret") { fills.push({ source: "secret", key: ref.key, field, value: "" }); continue; }
+      if (!this.safeFills.has(step.id)) continue;
+      const data = this.ctx.request.testData;
+      const value = ref.source === "literal" ? ref.key
+        : Object.hasOwn(data, ref.key) ? String(data[ref.key] ?? "") : this.generated.get(ref.key);
+      if (value === undefined || leaks(ref.key) || leaks(value)) continue;
+      if (ref.source === "literal") literalKeys.add(ref.key);
+      fills.push({ source: ref.source, key: ref.key, field, value });
+    }
+    return { fills, literalKeys };
+  }
+
+  /**
    * Ask only after ordinary recovery failed (2026-11-21). Keep the page open; fresh screenshots use the same artifact
    * path as step evidence. Both clocks pause, but cancellation remains live. No port preserves scripted behavior.
    */
@@ -1068,20 +1478,16 @@ class ExplorationRun {
     planned: PlannedStep[],
     at: number,
     signIn = false,
-    { observation, page, guidance, arrived, onRejected }: {
-      observation?: string; page?: PageContext; guidance?: string; arrived?: boolean; onRejected?: (reason: ReplanReason) => void;
+    { observation, page, guidance, guidanceFrom, arrived, onRejected }: {
+      observation?: string; page?: PageContext; guidance?: string; guidanceFrom?: "browser_use"; arrived?: boolean; onRejected?: (reason: ReplanReason) => void;
     } = {},
   ): Promise<PlannedStep[] | null> {
     const failed = planned[at]!;
     // Recovery and unseen-page arrivals enter here; ordinary on-track steps produce no diagnostic (KI-089, 2026-11-22).
     const rejected = async (reason: ReplanReason, detail?: string): Promise<null> => {
       onRejected?.(reason);
-      let redacted = detail ? this.redactString(detail) : undefined;
       // These diagnostics enter the public timeline: strip credential values even when model context retains them.
-      for (const name of this.ctx.secrets.names) {
-        const value = this.ctx.secrets.get(name);
-        if (value && redacted) redacted = redacted.split(value).join("[REDACTED]");
-      }
+      const redacted = detail ? this.stripSecrets(this.redactString(detail)) : undefined;
       const payload = {
         scenarioId: scenario.id,
         afterStepId: arrived ? planned[at - 1]!.id : failed.id,
@@ -1112,7 +1518,7 @@ class ExplorationRun {
         failed: observation ? { ...failed, description: `${failed.description} — Review: ${observation}` } : failed,
         page: page ?? await this.pageContext.capture(this.lastViewport, this.input.budget),
         ...(signIn ? { signIn: true } : {}),
-        ...(guidance ? { guidance } : {}),
+        ...(guidance ? { guidance, ...(guidanceFrom ? { guidanceFrom } : {}) } : {}),
         remaining: planned.slice(at + 1),
         url: this.url(),
         inventory: await this.readInventory(),
@@ -1132,7 +1538,7 @@ class ExplorationRun {
         this.rethrowIfFatal(err);
       }
       if (this.pageClosed()) return { steps: null, reason: "model_failed", issues: undefined } as const;
-      this.rethrowIfFatal(err);
+      if (guidanceFrom !== "browser_use") this.rethrowIfFatal(err);
       return { steps: null, reason: "model_failed", issues: undefined } as const;
     });
     if (this.input.budget.aborted) return rejected("budget_aborted");
@@ -1152,7 +1558,7 @@ class ExplorationRun {
     if (arrived && ahead.some((p) => !steps.some((s) => isDestructiveStep(s) && sameAction(p.description, s.description)))) return rejected("destructive_not_planned", "The refinement omitted a destructive action still ahead");
     await this.ctx.publish({
       type: "plan.revised",
-      message: arrived ? `After step ${planned[at - 1]!.id}: the remaining steps were planned from the page as it is (${steps.length} steps)` : `Step ${failed.id} ${guidance ? "received the user’s instruction" : signIn ? "opened a sign-in prompt" : observation ? "went off track" : "failed"}: the rest of the scenario was planned again (${steps.length} steps)`,
+      message: arrived ? `After step ${planned[at - 1]!.id}: the remaining steps were planned from the page as it is (${steps.length} steps)` : `Step ${failed.id} ${guidance && guidanceFrom === "browser_use" ? "failed: Browser Use found a way past it;" : `${guidance ? "received the user’s instruction" : signIn ? "opened a sign-in prompt" : observation ? "went off track" : "failed"}:`} the rest of the scenario was planned again (${steps.length} steps)`,
       payload: { scenarioId: scenario.id, afterStepId: arrived ? planned[at - 1]!.id : failed.id, stepCount: steps.length },
     });
     return steps;
@@ -1312,11 +1718,11 @@ class ExplorationRun {
     return [...entered.values()];
   }
 
-  private async generatedInput(step: PlannedStep, located: Located): Promise<{ value: string; llm: LlmStepUsage | null }> {
+  private async generatedInput(step: PlannedStep, located: Located, describe?: () => Promise<FieldFacts | null>): Promise<{ value: string; llm: LlmStepUsage | null }> {
     const ref = step.inputRef!;
     const source = ref.source === "secret" ? "secret" : "testData";
     if (this.generated.has(ref.key)) return this.generateFor(source, ref.key, step.description, NO_FIELD_FACTS);
-    const field = (await this.recorder.describeField?.(this.page, located.element.selector).catch(() => null)) ?? NO_FIELD_FACTS;
+    const field = (await (describe ? describe() : this.recorder.describeField?.(this.page, located.element.selector).catch(() => null))) ?? NO_FIELD_FACTS;
     return this.generateFor(source, ref.key, step.description, field);
   }
 
@@ -1510,8 +1916,9 @@ class ExplorationRun {
     target: Located,
     completeForm = false,
     how: "click" | "press_enter" = "click",
+    snapshot?: { label: string; url: string },
   ): Promise<Attempt> {
-    const located = how === "click" ? await this.reachable(target) : target;
+    const located = how === "click" && !snapshot ? await this.reachable(target) : target;
     await this.enforcePolicy(step, instruction, located, "act");
     if (completeForm) await this.completeRequiredFields(step, located);
     await this.retypeCleared();
@@ -1533,6 +1940,8 @@ class ExplorationRun {
     let result;
     // Whether the click opens a sign-in prompt the step did not ask for (KI-073): read before and after it.
     const signInBefore = step.kind === "login" ? null : await this.signInState();
+    if (snapshot && (this.url() !== snapshot.url || !await this.snapshotButtonAvailable(snapshot.label) ||
+      await this.recorder.exactControl?.(this.page, snapshot.label, ["button"]) !== located.element.selector)) return "final";
     const requests = this.watchRequests();
     try {
       try {
@@ -1640,12 +2049,19 @@ class ExplorationRun {
     }
     if (field) field.selector = located.element.selector;
     await this.enforcePolicy(step, step.description, located, "fill");
-    const radio = this.recorder.check !== undefined && step.kind !== "search" && step.inputRef?.source !== "secret" && located.info.role === "radio"
-      && (await this.recorder.describeField?.(this.page, located.element.selector).catch((err: unknown) => {
+    // One read of the field serves the radio check, the generator and the password mark.
+    let described: Promise<FieldFacts | null> | undefined;
+    const describe = (): Promise<FieldFacts | null> => (described ??= (async () => {
+      try {
+        return (await this.recorder.describeField?.(this.page, located.element.selector)) ?? null;
+      } catch (err) {
         this.rethrowIfFatal(err);
         return null;
-      }))?.type === "radio";
-    const generated = provided === null && !radio ? await this.generatedInput(step, located) : null;
+      }
+    })());
+    const radio = this.recorder.check !== undefined && step.kind !== "search" && step.inputRef?.source !== "secret" && located.info.role === "radio"
+      && (await describe())?.type === "radio";
+    const generated = provided === null && !radio ? await this.generatedInput(step, located, describe) : null;
     const value = provided ?? generated?.value ?? "";
 
     await this.reserve();
@@ -1661,6 +2077,11 @@ class ExplorationRun {
       ...(generated ? { generatedValue: generated.value, llm: generated.llm } : {}),
     };
     let chose: "select" | "choose" | void = undefined;
+    // The scout needs the field read before anything is typed (a field re-rendered afterwards cannot be read again).
+    const before = this.deps.recoveryScout ? await describe().catch((err: unknown) => {
+      this.rethrowCancelOrBudget(err);
+      return null;
+    }) : null;
     try {
       if (radio && this.recorder.check) {
         const option = normalizeName(value);
@@ -1673,10 +2094,12 @@ class ExplorationRun {
       else chose = await this.recorder.select(this.page, located.element.selector, value);
     } catch (err) {
       this.rethrowIfFatal(err);
+      if (this.deps.recoveryScout) this.withhold(value, scoutField(before, how));
       await this.record({ ...base, outcome: "FAILED", error: firstLine(err) });
       return "failed";
     }
-    await this.record({ ...base, outcome: "SUCCESS", onGoldenPath: true, ...(radio ? { fillMethod: "check" as const } : chose === "choose" ? { fillMethod: "choose" as const } : {}) });
+    const recorded = await this.record({ ...base, outcome: "SUCCESS", onGoldenPath: true, ...(radio ? { fillMethod: "check" as const } : chose === "choose" ? { fillMethod: "choose" as const } : {}) });
+    if (this.deps.recoveryScout && !radio) await this.noteTyped(recorded.id, located.element.selector, value, before, how);
     if (how === "fill" && !radio) this.typed.push({ step, located, value, ...(generated ? { generatedValue: generated.value } : {}) });
     return "ok";
   }
@@ -1706,7 +2129,8 @@ class ExplorationRun {
   }
 
   private async completeField(step: PlannedStep, field: RequiredField): Promise<void> {
-    const facts = (await this.recorder.describeField?.(this.page, field.selector).catch(() => null)) ?? NO_FIELD_FACTS;
+    const read = (await this.recorder.describeField?.(this.page, field.selector).catch(() => null)) ?? null;
+    const facts = read ?? NO_FIELD_FACTS;
     const name = fieldName(facts);
     // A hidden checkbox input is checked, and replayed, through the label a visitor clicks (KI-094).
     const target = field.how === "check" ? ((await this.checkTarget(field.selector)) ?? field.selector) : field.selector;
@@ -1746,10 +2170,12 @@ class ExplorationRun {
       else await this.recorder.fill(this.page, field.selector, input!.value);
     } catch (err) {
       this.rethrowIfFatal(err);
+      if (this.deps.recoveryScout && field.how !== "check") this.withhold(input!.value, scoutField(read, field.how));
       await this.record({ ...base, outcome: "FAILED", error: firstLine(err) });
       return;
     }
-    await this.record({ ...base, outcome: "SUCCESS", onGoldenPath: true });
+    const added = await this.record({ ...base, outcome: "SUCCESS", onGoldenPath: true });
+    if (this.deps.recoveryScout && field.how !== "check") await this.noteTyped(added.id, field.selector, input!.value, read, field.how);
     if (field.how === "fill") {
       const element: ObservedElement = { selector: field.selector, description: name, method: "fill", arguments: [] };
       this.typed.push({
@@ -1926,11 +2352,15 @@ class ExplorationRun {
         this.rethrowIfFatal(err);
         return null;
       });
-      if (fact) facts.set(request.key, fact);
+      if (fact) facts.set(request.key, this.scoutFact(fact));
     }
     // Keep evidence from the same moment as a transient reading, before any slow extraction/lookup.
     const artifacts = facts.size > 0 ? await this.screenshot(`${checkpoint}.png`, `at checkpoint ${checkpoint}`) : null;
     return { stepId, facts, artifacts };
+  }
+
+  private scoutFact(fact: ObservedFact): ObservedFact {
+    return this.scoutMayHaveChangedSite ? { ...fact, affectedByRecoveryScout: true } : fact;
   }
 
   private async checkpoint(step: PlannedStep): Promise<Attempt> {
@@ -1950,7 +2380,7 @@ class ExplorationRun {
         this.rethrowIfFatal(err);
         return null;
       });
-      if (bound) early.set(request.key, bound);
+      if (bound) early.set(request.key, this.scoutFact(bound));
     }
     const remaining = requests.filter((r) => !early.has(r.key));
 
@@ -1961,7 +2391,7 @@ class ExplorationRun {
       values = extracted;
     }
 
-    const captured: ObservedFact[] = [urlFact(this.page, { checkpoint, stepId })];
+    const captured: ObservedFact[] = [this.scoutFact(urlFact(this.page, { checkpoint, stepId }))];
     for (const request of requests) {
       const observed = early.get(request.key);
       if (observed) {
@@ -2015,7 +2445,7 @@ class ExplorationRun {
           if (counted?.provenance === "DOM_VERIFIED") fact = counted;
         }
       }
-      captured.push(fact);
+      captured.push(this.scoutFact(fact));
     }
 
     await this.reserve();
@@ -2745,6 +3175,7 @@ class ExplorationRun {
       ...(draft.fillMethod !== undefined ? { fillMethod: draft.fillMethod } : {}),
       ...(draft.actMethod !== undefined ? { actMethod: draft.actMethod } : {}),
       ...(draft.judgment !== undefined ? { judgment: draft.judgment } : {}),
+      ...(draft.judgment !== undefined && this.scoutMayHaveChangedSite ? { affectedByRecoveryScout: true } : {}),
       ...(draft.signInPrompt ? { signInPrompt: true } : {}),
       ...(draft.siteError !== undefined ? { siteError: draft.siteError.slice(0, 200) } : {}),
       ...(draft.discoveryRoute ? { discoveryRoute: true } : {}),

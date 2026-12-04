@@ -105,6 +105,15 @@ def test_grounding_uses_the_pages_the_browser_opened():
     assert pages_from(log) == frozenset({'/catalog', '/cart'})
 
 
+def test_recovery_proxy_disables_other_hosts_and_page_logs():
+    key, _ = new_job_key()
+    config = Config(fixture_url='http://127.0.0.1:4599/', model='scripted', live_sites=True, live_other_hosts='public')
+    target = LiveTarget(url=f'https://{HOST}/', host=HOST, path='/')
+    args = egress_proxy_args(config, target, 'egress', 'net', 0, key, recovery=True)
+    assert 'EGRESS_OTHER_HOSTS=none' in args
+    assert 'EGRESS_LOG_PAGES=0' in args
+
+
 @pytest.fixture
 def upstream(tmp_path):
     """A TLS 'public site' on loopback, recording what it receives."""
@@ -175,8 +184,11 @@ def test_live_proxy_end_to_end(upstream, tmp_path, capsys):
         async def lookup(host, port):
             return ['127.0.0.1']
 
+        from discovery_service.egress_proxy import RecoveryWrites
+
+        writes = RecoveryWrites()
         proxy = LiveProxy(HOST, key, workdir=str(tmp_path / 'egress'), permitted=lambda a: True,
-                          upstream_ssl=client_ctx, upstream_port=up_port, lookup=lookup)
+                          upstream_ssl=client_ctx, upstream_port=up_port, lookup=lookup, writes=writes)
         srv = await asyncio.start_server(proxy.handle, '127.0.0.1', 0)
         port = srv.sockets[0].getsockname()[1]
         get = f'GET /catalog?page=2 HTTP/1.1\r\nHost: {HOST}\r\nSec-Fetch-Dest: document\r\n\r\n'.encode()
@@ -201,6 +213,7 @@ def test_live_proxy_end_to_end(upstream, tmp_path, capsys):
         # A name that resolves to a private address is refused before any connection.
         private = LiveProxy(HOST, key, workdir=str(tmp_path / 'egress2'), lookup=lambda h, p: asyncio.sleep(0, ['10.0.0.5']))
         resolved = await private.resolve(HOST)
+        assert writes.count == 3  # POST checkout, chunked PATCH, and POST register
         for s in (srv, up):
             s.close()
             await s.wait_closed()

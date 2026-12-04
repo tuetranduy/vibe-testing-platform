@@ -14,6 +14,7 @@ import {
   type DiscoveryOutcomeStatus,
   type DiscoveryResult,
   type DiscoverySummary,
+  type RecoveryResult,
   type SitePage,
   type SuggestionSetDraft,
 } from "@platform/contracts";
@@ -125,7 +126,7 @@ const messages = (label: string): Record<DiscoveryOutcomeStatus, string> => ({
 });
 
 /** The broker's status and reason, as the platform classifies them: a time limit is TIMED_OUT, not a failure. */
-export function classifyDiscoveryResult(result: DiscoveryResult): { status: DiscoveryOutcomeStatus; reason: DiscoveryOutcomeReason } {
+export function classifyDiscoveryResult(result: DiscoveryResult | RecoveryResult): { status: DiscoveryOutcomeStatus; reason: DiscoveryOutcomeReason } {
   const reason = result.reason ?? (result.status === "COMPLETED" ? "ok" : "no_result");
   if (result.status === "COMPLETED") return { status: "COMPLETED", reason };
   if (reason === "timeout" || reason === "hard_deadline") return { status: "TIMED_OUT", reason };

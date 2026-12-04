@@ -13,6 +13,7 @@ export const STATUS_REASON_TEXT: Record<StatusReason, string> = {
   PRECONDITION_NOT_MET: "An earlier step it depends on could not be completed",
   SIGN_IN_REQUIRED: "The site asked to sign in for an action this check needs, and the test could not get past it as a guest or with a new account; add credentials to test it",
   // INCONCLUSIVE
+  RECOVERY_SCOUT_MAY_HAVE_CHANGED_SITE: "Browser Use may have changed the site while looking for a way past a stuck step, so this result cannot be relied on.",
   STEP_LIMIT_REACHED: "The run reached its step limit before this could be checked",
   EXPLORATION_BUDGET_EXHAUSTED: "Exploring the site ran out of time before this could be checked",
   FACT_NOT_OBSERVED: "The information needed to check this was not found on the page",

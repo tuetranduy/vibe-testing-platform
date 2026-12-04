@@ -11,7 +11,8 @@ import {
 } from "./run";
 import { ExplorationStepSchema } from "./exploration";
 import { SuggestionIdSchema } from "./suggestions";
-import { DiscoveryProgressSchema, DiscoverySummarySchema } from "./discovery";
+import { DiscoveryOutcomeReasonSchema, DiscoveryProgressSchema, DiscoverySummarySchema, DiscoveryStatisticsSchema } from "./discovery";
+import { RecoveryRouteSchema, RecoverySkipReasonSchema } from "./recovery";
 
 const envelope = {
   id: z.string(),
@@ -24,6 +25,8 @@ const envelope = {
 
 const ev = <T extends string, P extends z.ZodType>(type: T, payload: P) =>
   z.object({ ...envelope, type: z.literal(type), payload });
+
+const recoveryScenarioId = z.string().regex(/^SC-[1-5]$/);
 
 const StagePayload = z.object({ stage: RunLifecycleSchema });
 
@@ -67,6 +70,19 @@ export const TestEventSchema = z.discriminatedUnion("type", [
   ev("discovery.progress", DiscoveryProgressSchema),
   ev("discovery.completed", DiscoverySummarySchema),
   ev("discovery.failed", DiscoverySummarySchema),
+  // The Browser Use recovery scout ran, or was skipped, for a stuck exploration step. Never carries the URL, session or values.
+  ev("recovery.started", z.strictObject({ scenarioId: recoveryScenarioId, stepId: z.string(), engine: z.literal("browser_use") })),
+  ev("recovery.completed", z.strictObject({
+    scenarioId: recoveryScenarioId, stepId: z.string(), outcome: RecoveryRouteSchema.shape.outcome,
+    stepCount: z.number().int().min(0).max(8), reason: RecoveryRouteSchema.shape.reason,
+    statistics: DiscoveryStatisticsSchema.optional(), sessionTruncated: z.literal(true).optional(),
+    siteWrites: z.number().int().nonnegative().optional(),
+  })),
+  ev("recovery.failed", z.strictObject({
+    scenarioId: recoveryScenarioId, stepId: z.string(), reason: DiscoveryOutcomeReasonSchema,
+    siteWrites: z.number().int().nonnegative().optional(),
+  })),
+  ev("recovery.skipped", z.strictObject({ scenarioId: recoveryScenarioId, stepId: z.string(), reason: RecoverySkipReasonSchema })),
   ev("stage.started", StagePayload),
   ev("stage.completed", StagePayload),
   ev("stage.skipped", StagePayload),

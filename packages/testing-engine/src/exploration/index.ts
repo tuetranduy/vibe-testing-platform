@@ -11,3 +11,4 @@ export * from "./way-there";
 export * from "./replanner";
 export * from "./sign-in-prompt";
 export * from "./site-error";
+export * from "./recovery-scout";

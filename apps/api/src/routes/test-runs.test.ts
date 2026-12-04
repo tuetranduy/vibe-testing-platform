@@ -1,7 +1,7 @@
 import { TestRunSummarySchema } from "@platform/contracts";
 import { EventRepository, LlmSettingsRepository, ProviderKeyRepository, RunRepository, SecretRepository, schema } from "@platform/db";
 import { OTHER_TENANT_ID, TEST_TENANT_ID } from "@platform/db/testing";
-import { runCancelChannel } from "@platform/event-bus";
+import { recoveryEnabled, runCancelChannel, setRecoveryEnabled } from "@platform/event-bus";
 import { decryptSecret, encryptProviderKey } from "@platform/security";
 import { eq } from "drizzle-orm";
 import { Redis } from "ioredis";
@@ -20,6 +20,7 @@ beforeEach(() => {
   t.deps.config.llm = FAKE_LLM;
   delete t.deps.config.discovery;
   delete t.deps.config.verifiedDiscoverySites;
+  delete t.deps.config.recoveryAvailable;
 });
 
 const post = (body: unknown, headers: Record<string, string> = {}) =>
@@ -233,6 +234,133 @@ describe("POST /v1/test-runs", () => {
   });
 });
 
+describe("/v1/settings/discovery: the recovery scout flag", () => {
+  const get = (headers: Record<string, string> = auth) => t.app.inject({ method: "GET", url: "/v1/settings/discovery", headers });
+  const put = (payload: unknown, headers: Record<string, string> = auth) =>
+    t.app.inject({ method: "PUT", url: "/v1/settings/discovery", headers, payload: payload as object });
+  const flag = () => recoveryEnabled(t.redis, TEST_TENANT_ID);
+  const audited = async (action: string) => t.audit.filter((e) => e.action === action);
+
+  beforeEach(async () => {
+    await setRecoveryEnabled(t.redis, TEST_TENANT_ID, false);
+    await t.redis.del(`browser-use:enabled:${TEST_TENANT_ID}`);
+    t.audit.length = 0;
+  });
+
+  afterAll(async () => {
+    await setRecoveryEnabled(t.redis, TEST_TENANT_ID, false);
+    await t.redis.del(`browser-use:enabled:${TEST_TENANT_ID}`);
+  });
+
+  it("admin reads recovery availability and flag", async () => {
+    expect((await get()).json().recovery).toEqual({ available: false, enabled: false });
+    t.deps.config.recoveryAvailable = true;
+    await setRecoveryEnabled(t.redis, TEST_TENANT_ID, true);
+    expect((await get()).json()).toEqual({ available: false, enabled: false, recovery: { available: true, enabled: true } });
+    t.deps.config.recoveryAvailable = false;
+    expect((await get()).json().recovery).toEqual({ available: false, enabled: false });
+  });
+
+  it("admin enables recovery without touching discovery, even for a tenant outside the discovery allowlist", async () => {
+    t.deps.config.recoveryAvailable = true;
+    const res = await put({ recovery: { enabled: true } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ available: false, enabled: false, recovery: { available: true, enabled: true } });
+    expect(await flag()).toBe(true);
+    expect(await t.redis.get(`browser-use:enabled:${TEST_TENANT_ID}`)).toBeNull();
+    expect((await audited("settings.recovery.updated")).map((e) => e.enabled)).toEqual([true]);
+    expect(await audited("settings.discovery.updated")).toHaveLength(0);
+  });
+
+  it("enabling unavailable recovery is 422 RECOVERY_UNAVAILABLE and writes nothing, discovery included", async () => {
+    t.deps.config.discovery = { fixtureUrl: "http://demo-shop:4000/", tenantIds: [TEST_TENANT_ID] };
+    const res = await put({ enabled: true, recovery: { enabled: true } });
+    expect(res.statusCode).toBe(422);
+    expect(res.json().code).toBe("RECOVERY_UNAVAILABLE");
+    expect(await flag()).toBe(false);
+    expect((await get()).json().enabled).toBe(false);
+    expect(await audited("settings.recovery.updated")).toHaveLength(0);
+    expect(await audited("settings.discovery.updated")).toHaveLength(0);
+  });
+
+  it("an unavailable discovery enable leaves a recovery change in the same PUT unwritten", async () => {
+    t.deps.config.recoveryAvailable = true;
+    const res = await put({ enabled: true, recovery: { enabled: true } });
+    expect(res.statusCode).toBe(422);
+    expect(res.json().code).toBe("DISCOVERY_UNAVAILABLE");
+    expect(await flag()).toBe(false);
+  });
+
+  it("turns recovery off even when it is not available", async () => {
+    await setRecoveryEnabled(t.redis, TEST_TENANT_ID, true);
+    const res = await put({ recovery: { enabled: false } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().recovery).toEqual({ available: false, enabled: false });
+    expect(await flag()).toBe(false);
+  });
+
+  it("a PUT carrying both writes both and audits both", async () => {
+    t.deps.config.recoveryAvailable = true;
+    t.deps.config.discovery = { fixtureUrl: "http://demo-shop:4000/", tenantIds: [TEST_TENANT_ID] };
+    const res = await put({ enabled: true, recovery: { enabled: true } });
+    expect(res.json()).toEqual({ available: true, enabled: true, recovery: { available: true, enabled: true } });
+    expect(await audited("settings.recovery.updated")).toHaveLength(1);
+    expect(await audited("settings.discovery.updated")).toHaveLength(1);
+  });
+
+  it("a failed combined update leaves both flags unchanged", async () => {
+    t.deps.config.recoveryAvailable = true;
+    t.deps.config.discovery = { fixtureUrl: "http://demo-shop:4000/", tenantIds: [TEST_TENANT_ID] };
+    const set = vi.spyOn(t.redis, "set");
+    const mset = vi.spyOn(t.redis, "mset").mockRejectedValue(new Error("Redis unavailable"));
+    try {
+      expect((await put({ enabled: true, recovery: { enabled: true } })).statusCode).toBe(503);
+      expect(set).not.toHaveBeenCalled();
+      expect((await get()).json()).toEqual({ available: true, enabled: false, recovery: { available: true, enabled: false } });
+    } finally {
+      mset.mockRestore();
+      set.mockRestore();
+    }
+  });
+
+  it("a discovery-only PUT leaves the recovery flag alone", async () => {
+    t.deps.config.recoveryAvailable = true;
+    t.deps.config.discovery = { fixtureUrl: "http://demo-shop:4000/", tenantIds: [TEST_TENANT_ID] };
+    await setRecoveryEnabled(t.redis, TEST_TENANT_ID, true);
+    expect((await put({ enabled: true })).json()).toEqual({ available: true, enabled: true, recovery: { available: true, enabled: true } });
+    expect(await audited("settings.recovery.updated")).toHaveLength(0);
+  });
+
+  it("without Redis, or when the write fails, a recovery change is 503 RECOVERY_UNAVAILABLE", async () => {
+    t.deps.config.recoveryAvailable = true;
+    const saved = t.deps.discoveryRollout;
+    try {
+      delete t.deps.discoveryRollout;
+      const res = await put({ recovery: { enabled: true } });
+      expect(res.statusCode).toBe(503);
+      expect(res.json().code).toBe("RECOVERY_UNAVAILABLE");
+      t.deps.discoveryRollout = { get: async () => null, set: async () => { throw new Error("down"); }, del: async () => { throw new Error("down"); } } as never;
+      expect((await put({ recovery: { enabled: true } })).json().code).toBe("RECOVERY_UNAVAILABLE");
+      expect((await put({ recovery: { enabled: false } })).statusCode).toBe(503);
+    } finally {
+      t.deps.discoveryRollout = saved;
+    }
+    expect(await flag()).toBe(false);
+  });
+
+  it("non-admin gets 403", async () => {
+    const member = await signInMember(t);
+    expect((await get(member.headers)).statusCode).toBe(403);
+    expect((await put({ recovery: { enabled: true } }, member.headers)).statusCode).toBe(403);
+  });
+
+  it.each([[{}], [{ recovery: {} }], [{ recovery: { enabled: "yes" } }], [{ recovery: { enabled: true, x: 1 } }], [{ other: true }]])(
+    "PUT with %j is 400", async (body) => {
+      expect((await put(body)).statusCode).toBe(400);
+    },
+  );
+});
+
 describe("POST /v1/test-runs: the run's model (request → Settings → environment)", () => {
   /** LLM_PROVIDER=anthropic with ANTHROPIC_API_KEY set, no Gemini key. */
   const ANTHROPIC_ENV: ApiLlmConfig = {
@@ -265,14 +393,14 @@ describe("POST /v1/test-runs: the run's model (request → Settings → environm
 
     t.deps.config.discovery = { fixtureUrl: targetUrl, tenantIds: [TEST_TENANT_ID] };
     expect((await capability()).json()).toEqual({ fixtureUrl: null });
-    expect((await toggle(true)).json()).toEqual({ available: true, enabled: true });
+    expect((await toggle(true)).json()).toMatchObject({ available: true, enabled: true });
     expect((await capability()).json()).toEqual({ fixtureUrl: targetUrl });
     expect((await post({ ...request, targetUrl: targetUrl + "elsewhere" })).json().code).toBe("DISCOVERY_UNAVAILABLE");
     expect((await post({ ...request, options: { autonomousDiscovery: true, autoConfirmCriteria: true } })).statusCode).toBe(400);
     const accepted = await post(request);
     expect(accepted.statusCode).toBe(202);
     expect((await new RunRepository(t.tdb.db).findById(accepted.json().runId))?.request.options.autonomousDiscovery).toBe(true);
-    expect((await toggle(false)).json()).toEqual({ available: true, enabled: false });
+    expect((await toggle(false)).json()).toMatchObject({ available: true, enabled: false });
     expect((await capability()).json()).toEqual({ fixtureUrl: null });
     expect((await post(request)).statusCode).toBe(422);
   });

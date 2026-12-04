@@ -59,6 +59,8 @@ export type StepReview = z.infer<typeof StepReviewSchema>;
 
 export const ExplorationStepSchema = z.object({
   id: z.string(),
+  /** A judgment used page evidence captured after a scout may have changed the site. */
+  affectedByRecoveryScout: z.literal(true).optional(),
   runId: z.string(),
   index: z.number().int().min(0),
   plannedStepId: z.string().nullable(),
@@ -128,6 +130,8 @@ export type FactValue = z.infer<typeof FactValueSchema>;
 
 export const ObservedFactSchema = z
   .object({
+    /** This reading was captured after a scout may have changed the site. */
+    affectedByRecoveryScout: z.literal(true).optional(),
     key: FactKeySchema,
     checkpoint: CheckpointSchema,
     value: FactValueSchema,

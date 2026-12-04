@@ -258,3 +258,98 @@ def test_a_job_uses_the_runs_own_model_and_settings_key_not_the_environment(monk
     assert 'sk-ant-run-key-1234' not in json.dumps(stats) and 'sk-ant-run-key-1234' not in resp.line()
     with pytest.raises(ValueError):
         parse_request(json.dumps({**INPUT, 'model': {'provider': 'openai', 'model': 'x', 'apiKey': 'sk-0123456789'}}).encode())
+
+
+# --- recovery jobs ---
+
+RECOVERIES = '/internal/v1/recoveries'
+RECOVERY = {
+    'schemaVersion': 'recovery.v1', 'runId': 'run_fixture', 'startUrl': FIXTURE + 'checkout?step=2',
+    'session': {'cookies': [], 'origins': []}, 'goal': 'Complete the checkout as a guest shopper.',
+    'done': ['Open the cart'], 'failed': {'description': 'Click Continue', 'error': 'element not found'},
+    'remaining': [{'description': 'Pay', 'destructive': True}], 'values': [],
+}
+
+
+def post_recovery(client, value, **kwargs):
+    raw = body_of(value)
+    key = kwargs.pop('key', f'{value.get("runId", "run_fixture")}:recovery.v1')
+    return client.post(RECOVERIES, content=raw,
+                       headers={**headers('POST', RECOVERIES, raw, key=key, **kwargs), 'content-type': 'application/json'})
+
+
+async def hang(request, _config, on_progress):
+    await asyncio.Event().wait()
+
+
+def test_recovery_submit_requires_signature():
+    with TestClient(create_app(Config(FIXTURE, 'scripted'), SECRET, runner=hang, recover_runner=hang)) as client:
+        assert client.post(RECOVERIES, json=RECOVERY).status_code == 401
+        assert post_recovery(client, RECOVERY, age=61).status_code == 401
+        assert post_recovery(client, {**RECOVERY, 'extra': 1}).status_code == 422
+        assert post_recovery(client, RECOVERY, key='wrong:recovery.v1').status_code == 400
+
+
+def test_recovery_and_discovery_share_slots():
+    with TestClient(create_app(Config(FIXTURE, 'scripted'), SECRET, runner=hang, recover_runner=hang)) as client:
+        assert post(client, INPUT).status_code == 202
+        assert post_recovery(client, {**RECOVERY, 'runId': 'run_other'}).status_code == 429
+        assert client.get('/internal/health').json()['activeJobs'] == 1
+    with TestClient(create_app(Config(FIXTURE, 'scripted'), SECRET, runner=hang, recover_runner=hang)) as client:
+        assert post_recovery(client, RECOVERY).status_code == 202
+        assert post(client, {**INPUT, 'runId': 'run_other'}, run_id='run_other').status_code == 429
+        assert client.get('/internal/health').json()['activeJobs'] == 1
+
+
+def test_recovery_body_over_16kb_rejected():
+    with TestClient(create_app(Config(FIXTURE, 'scripted'), SECRET, runner=hang, recover_runner=hang)) as client:
+        big = b'x' * 20000
+        response = client.post(RECOVERIES, content=big, headers=headers('POST', RECOVERIES, big, key='run_fixture:recovery.v1'))
+        assert response.status_code == 413
+
+
+def test_recovery_result_polls_like_discovery_and_keys_are_per_kind():
+    from discovery_service.protocol import RecoveryResponse
+
+    seen = []
+
+    async def recover_runner(request, _config, on_progress):
+        seen.append(request)
+        on_progress(3)
+        return RecoveryResponse(runId=request.runId, status='FAILED', reason='timeout'), {}
+
+    with TestClient(create_app(Config(FIXTURE, 'scripted'), SECRET, runner=hang, recover_runner=recover_runner, slots=2)) as client:
+        with_kind = {**RECOVERY, 'kind': 'recovery'}
+        assert post_recovery(client, with_kind).status_code == 202
+        assert post_recovery(client, RECOVERY).status_code == 202  # same job, with or without kind
+        assert len(seen) == 1 and seen[0].kind == 'recovery'
+        path = RECOVERIES + '/run_fixture'
+        assert get(client, path).json() == {
+            'jobId': 'run_fixture', 'agentSteps': 3,
+            'result': {'schemaVersion': 'recovery.v1', 'runId': 'run_fixture', 'status': 'FAILED', 'reason': 'timeout'},
+        }
+        assert get(client, path + '/events').json() == {'agentSteps': 3}
+        assert post_recovery(client, {**RECOVERY, 'goal': 'A different goal for the same job'}).status_code == 409
+        # The same run id as a discovery is a different job.
+        assert get(client, BASE + '/run_fixture').status_code == 404
+        assert post(client, INPUT).status_code == 202
+        assert get(client, BASE + '/run_fixture').json()['jobId'] == 'run_fixture'
+        assert get(client, BASE + '/run_fixture').json().get('result') is None
+        assert delete(client, BASE + '/run_fixture').json()['result']['schemaVersion'] == 'discovery.v1'
+        assert get(client, path).json()['result']['status'] == 'FAILED'
+
+
+def test_recovery_non_ascii_body_under_16kb_is_accepted_and_deep_nesting_is_422():
+    goal = 'Hoàn tất thanh toán với tư cách khách. ' * 150  # ~6 KB raw, far larger once escaped
+    body = {**RECOVERY, 'goal': goal[:1000], 'done': ['Mở giỏ hàng ' * 20] * 5,
+            'session': {'cookies': [], 'origins': [{'origin': FIXTURE.rstrip('/'), 'localStorage': [{'name': 'n', 'value': 'ệ' * 3000}]}]}}
+    with TestClient(create_app(Config(FIXTURE, 'scripted'), SECRET, runner=hang, recover_runner=hang)) as client:
+        raw = json.dumps(body, ensure_ascii=False).encode()
+        assert 5300 < len(raw) < 16 * 1024 < len(json.dumps(body).encode())
+        response = client.post(RECOVERIES, content=raw, headers={
+            **headers('POST', RECOVERIES, raw, key='run_fixture:recovery.v1'), 'content-type': 'application/json'})
+        assert response.status_code == 202
+    with TestClient(create_app(Config(FIXTURE, 'scripted'), SECRET, runner=hang, recover_runner=hang)) as client:
+        deep = b'[' * 7000 + b']' * 7000
+        response = client.post(RECOVERIES, content=deep, headers=headers('POST', RECOVERIES, deep, key='run_fixture:recovery.v1'))
+        assert response.status_code == 422

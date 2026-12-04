@@ -431,7 +431,7 @@ describe("TestEventSchema", () => {
   });
 
   it("lists every type and knows the terminal ones", () => {
-    expect(TEST_EVENT_TYPES).toHaveLength(31);
+    expect(TEST_EVENT_TYPES).toHaveLength(35);
     expect(TEST_EVENT_TYPES).toEqual(expect.arrayContaining([
       "discovery.started", "discovery.progress", "discovery.completed", "discovery.failed",
     ]));

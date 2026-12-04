@@ -17,6 +17,8 @@ export interface ApiConfig {
   privateAllowlist: string[];
   discovery?: DiscoveryAdmission;
   verifiedDiscoverySites?: boolean;
+  /** BROWSER_USE_RECOVERY=on. The API has no transport; only the worker does, and it also checks the tenant flag. */
+  recoveryAvailable?: boolean;
   /** Live sites: Browser Use may interact with the real site (the broker's inspecting egress proxy). */
   liveDiscoveryInteraction?: boolean;
   secretsKey: Buffer;
@@ -52,7 +54,7 @@ export interface ApiDeps {
   /** Publishing connection (events + cancel signals). */
   redis: Pick<Redis, "publish">;
   assistanceRedis?: Pick<Redis, "get" | "eval">;
-  discoveryRollout?: Pick<Redis, "get" | "set" | "del">;
+  discoveryRollout?: Pick<Redis, "get" | "set" | "del" | "mset">;
   hub: RunEventHub;
   queue: RunQueue;
   /** Rewrites a check from the user's words on the worker (2026-11-19); unset: 503 REVISE_UNAVAILABLE. */

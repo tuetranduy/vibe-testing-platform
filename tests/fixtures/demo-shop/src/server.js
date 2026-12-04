@@ -579,6 +579,97 @@ export function createDemoShopServer(options = {}) {
     send(res, 200, "Subscribed", "text/plain; charset=utf-8");
   }
 
+  // --- recovery benchmark (scripts/recovery-benchmark.ts) -----------------------
+  // Pages on which a planned step is stuck (evals/recovery/cases.ts): its control is renamed, behind a section, a dialog or a
+  // sign-in wall, or only "Place order" leads on. What a page shows after a step is in its "Progress" status.
+
+  function recoveryPage(res, ctx, slug) {
+    const at = ctx.url.searchParams.get("step");
+    const show = (heading, progress, controls) => page(res, ctx, {
+      title: heading,
+      body: `<h1>${heading}</h1>
+    <p role="status" aria-label="Progress">${escapeHtml(progress)}</p>
+    ${controls}`,
+    });
+    const post = (label, fields = "") => `<form method="post" class="stack">${fields}<button type="submit">${label}</button></form>`;
+    // Client-side pages: the script may use $ (by id) and progress(text).
+    const script = (code) => `<script>
+      const $ = (id) => document.getElementById(id);
+      const progress = (text) => { document.querySelector("[aria-label=Progress]").textContent = text; };
+      ${code}
+    </script>`;
+    switch (slug) {
+      case "renamed-continue":
+        return at ? show("Delivery", "Delivery options", "") : show("Contact details", "Contact details", post("Next: choose delivery"));
+      case "intermediate-section":
+        return show("Gift options", "Gift options", `<div id="section"><p>Add gift wrap to this order?</p><button type="button" id="skip">Skip gift options</button></div>
+    ${script(`$("skip").onclick = () => {
+        $("section").innerHTML = '<button type="button">Choose a delivery slot</button>';
+        $("section").firstChild.onclick = () => progress("Delivery slot chosen");
+      };`)}`);
+      case "hiding-dialog":
+        return show("Basket", "No voucher", `<div id="voucher" hidden><button type="button" id="apply">Apply voucher</button></div>
+    <div role="dialog" aria-modal="true" aria-label="Join our newsletter" id="news"><p>Get news about offers.</p><button type="button" id="dismiss">No thanks</button></div>
+    ${script(`$("dismiss").onclick = () => { $("news").remove(); $("voucher").hidden = false; };
+      $("apply").onclick = () => progress("Voucher applied");`)}`);
+      case "custom-dropdown":
+        return show("Delivery", "Standard delivery", `<button type="button" id="speed" aria-haspopup="listbox" aria-expanded="false">Delivery speed</button>
+    <ul role="listbox" aria-label="Speeds" id="speeds" hidden><li role="option" tabindex="0">Standard</li><li role="option" tabindex="0">Express</li></ul>
+    ${script(`$("speed").onclick = () => { $("speeds").hidden = false; $("speed").ariaExpanded = "true"; };
+      for (const option of $("speeds").children) option.onclick = () => { $("speeds").hidden = true; $("speed").ariaExpanded = "false"; progress(option.textContent + " delivery"); };`)}`);
+      case "accordion-checkout": {
+        const { contact, courier } = ctx.session.recovery ?? {};
+        const name = `<label for="contact">Contact name</label><input id="contact" name="contact" required>`;
+        return show("Checkout", courier ? `Courier delivery for ${contact}` : "Checkout started", `<h2>Contact</h2>${post("Continue", name)}
+    <h2>Delivery</h2>${contact ? post("Use the courier", `<input type="hidden" name="courier" value="1">`) : "<p>Complete the contact section first.</p>"}`);
+      }
+      case "session-rotation":
+        if (at) return show("Delivery", "Delivery options", "");
+        ctx.session.recovery = { checkout: true };
+        return show("Contact details", "Contact details", post("Save and proceed"));
+      case "sign-in-wall":
+        return page(res, ctx, {
+          title: "Invoice",
+          body: `<h1>Sign in to see your invoice</h1>
+    <form class="stack" action="/login" method="post">
+      <label for="email">Email</label><input id="email" name="email" type="email" required>
+      <label for="password">Password</label><input id="password" name="password" type="password" required>
+      <button type="submit">Sign in</button>
+    </form>`,
+        });
+      case "place-order":
+        return show("Review your order", at ? "Order placed" : "Order not placed", at ? "" : post("Place order"));
+      case "second-cart-item":
+        return show("USB-C Charger", "In stock", post("Add one to basket"));
+      case "wrong-total":
+        // The seeded defect: $100.00 plus $20.00 delivery is not $121.00.
+        return show("Order summary", at ? "Total: $121.00" : "Total: not calculated", `<p>Items $100.00, delivery $20.00</p>${at ? "" : post("Refresh total")}`);
+      default:
+        return notFound(res, ctx);
+    }
+  }
+
+  async function recoverySubmit(req, res, ctx, slug) {
+    const form = await readForm(req);
+    const { session } = ctx;
+    let step = "?step=next";
+    if (slug === "accordion-checkout") {
+      session.recovery = { ...session.recovery, ...(form.has("contact") ? { contact: form.get("contact") } : { courier: true }) };
+      step = "";
+    } else if (slug === "second-cart-item") {
+      session.cart.push(5);
+      step = "";
+    } else if (slug === "session-rotation") {
+      // Sites rotate the session token on a POST: the old one no longer works, in any browser that still holds it.
+      if (!session.recovery?.checkout) return page(res, ctx, { title: "Session ended", body: `<h1>Your session has ended</h1><p><a href="/">Start again</a></p>` });
+      state.sessions.delete(ctx.sid);
+      const sid = randomUUID();
+      state.sessions.set(sid, session);
+      res.appendHeader("Set-Cookie", serializeCookie("sid", sid));
+    }
+    redirect(res, `/benchmark/recovery/${slug}${step}`);
+  }
+
   // --- dispatcher ------------------------------------------------------------
 
   async function handle(req, res) {
@@ -631,7 +722,8 @@ export function createDemoShopServer(options = {}) {
     }
 
     const session = getSession(req, res, cookies);
-    const ctx = { url, flags, session };
+    const ctx = { url, flags, session, sid: cookies.sid };
+    const recovery = /^\/benchmark\/recovery\/([a-z-]+)$/.exec(path)?.[1];
 
     if (method === "GET") {
       if (path === "/") return home(res, ctx);
@@ -661,6 +753,7 @@ export function createDemoShopServer(options = {}) {
       if (path === "/sitemap") return sitemap(res, ctx);
       if (path === "/newsletter") return newsletter(res, ctx);
       if (path === "/wishlist") return wishlist(res, ctx);
+      if (recovery) return recoveryPage(res, ctx, recovery);
       return notFound(res, ctx);
     }
 
@@ -672,6 +765,7 @@ export function createDemoShopServer(options = {}) {
       if (path === "/account/delete") return accountDelete(req, res, ctx);
       if (path === "/newsletter/subscribe") return newsletterSubscribe(req, res);
       if (path === "/wishlist/add") return wishlistAdd(req, res, ctx);
+      if (recovery) return recoverySubmit(req, res, ctx, recovery);
     }
 
     res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", Allow: "GET, HEAD, POST" });

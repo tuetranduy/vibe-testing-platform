@@ -11,6 +11,7 @@ export * from "./assumptions";
 export * from "./describe-outcome";
 export * from "./suggestions";
 export * from "./discovery";
+export * from "./recovery";
 export * from "./findings";
 export * from "./coverage";
 export * from "./site-analysis";

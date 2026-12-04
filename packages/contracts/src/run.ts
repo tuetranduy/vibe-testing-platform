@@ -63,6 +63,7 @@ export const BlockReasonSchema = z.enum([
 export type BlockReason = z.infer<typeof BlockReasonSchema>;
 
 export const InconclusiveReasonSchema = z.enum([
+  "RECOVERY_SCOUT_MAY_HAVE_CHANGED_SITE",
   "STEP_LIMIT_REACHED",
   "EXPLORATION_BUDGET_EXHAUSTED",
   "FACT_NOT_OBSERVED",
@@ -246,6 +247,8 @@ export type StoredTestRunRequest = Omit<CreateTestRunRequest, "secrets" | "llm" 
    * model call. Its requirement and generated test are copies of that run's.
    */
   rerunOf?: string;
+  /** Result restrictions inherited with a saved Playwright test. */
+  rerunScoutAffectedCriteria?: string[];
   /** Phase C: the exploratory finding this run independently reproduces (its verdict decides the finding's status). */
   reproducesFinding?: { runId: string; findingId: string };
   /**

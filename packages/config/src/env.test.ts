@@ -83,6 +83,17 @@ describe("loadEnv", () => {
       TARGET_PRIVATE_ALLOWLIST: "browser-use-fixture:4599" })).toThrow(/TARGET_PRIVATE_ALLOWLIST/);
   });
 
+  it("BROWSER_USE_RECOVERY is off by default and needs no transport here (the API has none; the worker checks its own)", () => {
+    expect(loadEnv(validEnv)).toMatchObject({ BROWSER_USE_RECOVERY_SECONDS: 180 });
+    expect(loadEnv({ ...validEnv, BROWSER_USE_RECOVERY: "" }).BROWSER_USE_RECOVERY).toBeUndefined();
+    expect(loadEnv({ ...validEnv, BROWSER_USE_RECOVERY: "off" }).BROWSER_USE_RECOVERY).toBe("off");
+    expect(loadEnv({ ...validEnv, BROWSER_USE_RECOVERY: "on" }).BROWSER_USE_RECOVERY).toBe("on");
+    expect(() => loadEnv({ ...validEnv, BROWSER_USE_RECOVERY: "yes" })).toThrow(/BROWSER_USE_RECOVERY/);
+    for (const seconds of ["9", "361"]) {
+      expect(() => loadEnv({ ...validEnv, BROWSER_USE_RECOVERY_SECONDS: seconds })).toThrow(/BROWSER_USE_RECOVERY_SECONDS/);
+    }
+  });
+
   it("names each production discovery variable that is set, not the launcher regardless", () => {
     let message = "";
     try {

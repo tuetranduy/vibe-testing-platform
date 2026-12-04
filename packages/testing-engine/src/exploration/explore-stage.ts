@@ -3,7 +3,7 @@ import type { BrowserExplorer, ExplorerSession, SandboxedPage } from "@platform/
 import { collectEvidence, type EvidenceStore, type LocalArtifact } from "../evidence/collector";
 import { requireLlm, type EngineStages, type StageContext } from "../orchestrator/stages";
 import { actionPolicyFor } from "../shared/action-policy";
-import { runExploration, type ExplorationStore, type RecorderPort } from "./executor";
+import { runExploration, type ExplorationStore, type RecorderPort, type RecoveryScoutDeps } from "./executor";
 import type { ObserveCache } from "./observe-cache";
 
 /** A run's sandboxed browser (the worker's `RunSandbox`): the explorer's page plus teardown. */
@@ -47,6 +47,8 @@ export interface ExploreStageDeps {
   startRecording?(ctx: StageContext, sandbox: ExplorationSandbox): Promise<SessionRecording | null>;
   /** Where the recordings are stored (the rerun's evidence store). */
   recordingStore?(ctx: StageContext): EvidenceStore;
+  /** The Browser Use recovery scout for a stuck step (synchronous; its async checks run inside the executor). Absent or null: none. */
+  recoveryScout?(ctx: StageContext): RecoveryScoutDeps | null;
   /** Phase C: a live Browser Use request for routes to a step (opted-in runs only; see ExplorationDeps.findRoutes). */
   findRoutes?(ctx: StageContext, goal: string): Promise<import("@platform/contracts").DiscoveryRoute[]>;
 }
@@ -96,6 +98,7 @@ export function createExploreStage(deps: ExploreStageDeps): EngineStages["explor
         store: deps.store(ctx),
         ...(deps.logger ? { logger: deps.logger } : {}),
         assistance: deps.assistance?.(ctx),
+        ...(deps.recoveryScout ? { recoveryScout: deps.recoveryScout(ctx) } : {}),
         ...(deps.findRoutes && ctx.request.options.autonomousDiscovery ? { findRoutes: (goal: string) => deps.findRoutes!(ctx, goal) } : {}),
         ...(deps.replanner !== undefined ? { replanner: deps.replanner } : {}),
         ...(deps.stepReviewer !== undefined ? { stepReviewer: deps.stepReviewer } : {}),

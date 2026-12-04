@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import { DiscoveryFixtureUrlSchema } from "@platform/contracts";
+import { DEFAULT_RECOVERY_SECONDS, DiscoveryFixtureUrlSchema, MAX_DISCOVERY_SECONDS } from "@platform/contracts";
 import { z } from "zod";
 
 const intWithDefault = (def: number, min = 1, max = 1_000_000) =>
@@ -168,6 +168,13 @@ const EnvSchema = z
     BROWSER_USE_DISCOVERY_PRODUCTION: emptyAsUnset(z.literal("fixture-pilot")),
     /** The broker's total job slots, shared fairly across tenants and worker replicas (worker). */
     BROWSER_USE_DISCOVERY_CAPACITY: intWithDefault(1, 1, 16),
+    /**
+     * The recovery scout: Browser Use looks for a way past a stuck step, for tenants whose own flag is on.
+     * The API reads it too but has no transport, so the worker checks for one at start-up (createRecoveryScout).
+     */
+    BROWSER_USE_RECOVERY: emptyAsUnset(z.enum(["on", "off"])),
+    /** The most one scout may take. */
+    BROWSER_USE_RECOVERY_SECONDS: intWithDefault(DEFAULT_RECOVERY_SECONDS, 10, MAX_DISCOVERY_SECONDS),
     WORKER_CONCURRENCY: intWithDefault(2),
     /** A suite schedule's least time between two runs (V1.2 F3). */
     SCHEDULE_MIN_INTERVAL_MINUTES: intWithDefault(15, 1, 24 * 60),
