@@ -60,6 +60,21 @@ describe("createInputGenerator", () => {
     expect((await createInputGenerator(null).generate(request({ key: "first_name", field: field({ label: "First name" }) }))).value).not.toMatch(/^qa_/);
   });
 
+  it("a camelCase username key or a Vietnamese username label is a username too, never the model's (KI-077)", async () => {
+    const { llm, transport } = setup();
+    const gen = createInputGenerator(llm);
+    // The model named the key; the page labelled the field in Vietnamese ("Tên đăng nhập" = login name).
+    const a = await gen.generate(request({ key: "newAccountUsername", field: field({ label: "Tên đăng nhập" }) }));
+    expect(a).toEqual({ value: expect.stringMatching(/^qa_[0-9a-z]{6}$/), llm: null });
+    expect(transport.requests).toHaveLength(0);
+    expect((await gen.generate(request({ key: "account", field: field({ label: "Tên đăng nhập" }) }))).value).toMatch(/^qa_[0-9a-z]{6}$/);
+    expect((await gen.generate(request({ key: "account", field: field({ placeholder: "Nhập tên người dùng" }) }))).value).toMatch(/^qa_[0-9a-z]{6}$/);
+    expect((await gen.generate(request({ key: "loginName", field: field() }))).value).toMatch(/^qa_[0-9a-z]{6}$/);
+    expect(transport.requests).toHaveLength(0);
+    // A full name in Vietnamese ("Họ và tên") is not a username.
+    expect((await createInputGenerator(null).generate(request({ key: "newAccountName", field: field({ label: "Họ và tên" }) }))).value).not.toMatch(/^qa_/);
+  });
+
   it("an email is never the model's (it repeats one address, KI-063): unique to the run and the key, with no model call", async () => {
     const { llm, transport } = setup();
     const gen = createInputGenerator(llm);

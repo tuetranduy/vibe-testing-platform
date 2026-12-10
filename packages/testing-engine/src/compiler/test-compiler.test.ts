@@ -715,6 +715,15 @@ describe("compilePlaywrightTest: injection safety", () => {
     expect(checkGeneratedSource(out.source)).toEqual([]);
   });
 
+  it("a made-up username (qa_<token>) with no made-up email still gets a new token each time the test runs (KI-077)", () => {
+    const steps = shopFlow({ fill: { element: byRole("textbox", "Username"), inputRef: { source: "testData", key: "newAccountUsername" } } });
+    const out = compile({ steps, testData: { newAccountUsername: "qa_0gf82n" } });
+    expect(out.source).toMatch(/^import \{[^}]*\brefreshEmails\b[^}]*\} from "\.\/helpers";$/m);
+    expect(out.source).toMatch(/^refreshEmails\(data\);$/m);
+    expect(out.source.indexOf("refreshEmails(data);")).toBeLessThan(out.source.indexOf("test("));
+    expect(checkGeneratedSource(out.source)).toEqual([]);
+  });
+
   it("an email the user entered (not one the platform made up) is typed as it is, every time (KI-077)", () => {
     const steps = shopFlow({ fill: { element: byRole("textbox", "Email"), inputRef: { source: "testData", key: "email" } } });
     const out = compile({ steps, testData: { email: "jane.doe@company.test" } });

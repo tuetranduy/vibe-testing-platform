@@ -1,5 +1,5 @@
 import { randomInt } from "node:crypto";
-import { generateTestDataValue, isEmailKey, type ExplorationStep } from "@platform/contracts";
+import { generateTestDataValue, isEmailKey, keyWords, type ExplorationStep } from "@platform/contracts";
 import type { LlmClient } from "@platform/llm";
 import { z } from "zod";
 
@@ -105,12 +105,21 @@ function isEmailField(req: InputRequest): boolean {
   return [req.key, req.field.label, req.field.name, req.field.placeholder].some((t) => t !== null && isEmailKey(t));
 }
 
-/** A text field that takes a username: by its key, or its label / name / placeholder (never an email field). */
+/**
+ * A text field that takes a username: by its key (`newAccountUsername`, `user_name`), or its label / name / placeholder
+ * (never an email field). Labels in Vietnamese count too: "Tên đăng nhập", "Tên người dùng", "Tên tài khoản".
+ */
 function isUsernameField(req: InputRequest): boolean {
   if (req.field.options.length > 0 || req.field.type === "password") return false;
-  return [req.key, req.field.label, req.field.name, req.field.placeholder].some((t) => t !== null && USERNAME.test(t.replace(/_/g, " ")));
+  return [req.key, req.field.label, req.field.name, req.field.placeholder].some((t) => {
+    if (t === null) return false;
+    const words = keyWords(t.normalize("NFC"));
+    return USERNAME.test(words) || LOCALIZED_USERNAME.some((phrase) => words.includes(phrase));
+  });
 }
 const USERNAME = /\b(?:user\s*-?\s*name|login\s*name|nick\s*name|nickname|screen\s*name|handle)\b/i;
+/** Lower case, NFC. A bare "tài khoản" (account) is left out: it also labels an account number or type. */
+const LOCALIZED_USERNAME = ["tên đăng nhập", "tên người dùng", "tên tài khoản"];
 
 /** qa_<token>, the token from the run and the key, cut to the field's limits. */
 function uniqueUsername(req: InputRequest): string {

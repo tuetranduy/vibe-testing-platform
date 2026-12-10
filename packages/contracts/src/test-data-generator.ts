@@ -48,6 +48,9 @@ export const isEmailKey = (key: string): boolean => has(keyWords(key), "email", 
  */
 export const MADE_UP_EMAIL = /qa\.[0-9a-z]{6}@example\.com/;
 
+/** A username this generator made up (`qa_<token>`): renewed on every run of a generated test, like a made-up email. */
+export const MADE_UP_USERNAME = /\bqa_[0-9a-z]{6}\b/;
+
 /**
  * A synthetic value for `key`, or null for a credential-like key. `hint` (e.g. the criterion's description of
  * the value) is read too, after the key. `seed` fixes the random part (default: the key alone).
