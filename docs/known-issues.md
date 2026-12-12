@@ -1705,3 +1705,26 @@ replanner and way-there prompts (KI-078).
   validated by a live run.
 - **Not handled:** the underlying budget: 240 s was not enough for this register-then-login site on deepseek-flash, so
   the job still ends without ideas; a longer `discoveryMaxSeconds` or a faster model is the lever.
+
+## KI-101 — A missed field lookup on a half-filled form clicked a link that reloaded the page and emptied the form
+- **Severity:** Medium (the run submitted an empty form, went off track and spent two plan revisions refilling it; it
+  still passed).
+- **Where:** `packages/testing-engine/src/exploration/executor.ts` (`fill`, `openForm`, `click`).
+- **What:** `run_0mxk8wtkd968e2aedc805087a` (demowebshop.tricentis.com /register, deepseek-flash): with the first name,
+  last name, email and password typed, the lookup for "Confirm password" returned no element although the field was
+  there (the next lookup found it). `fill` went straight to `openForm`, whose lookup for "the link or button that opens
+  the page or form" returned the header's Register link. Following it reloaded /register and emptied the form; `click`
+  had already forgotten the typed fields, so `retypeCleared` had nothing to restore. Confirm password was typed into the
+  empty form, the step reviewer judged that step alone (on track), and PS-8 clicked Register on an empty form: off track.
+- **Resolved (2026-12-12, working tree):**
+  - **Retry:** with values already typed on the page, a missed field lookup is tried once more after the page settles,
+    before any recovery that clicks away.
+  - **No same-page links:** a way there that is a link to the page already open is not followed (`linkDestination` in
+    the recorder: the resolved href, ignoring the fragment). Fragment-only and `javascript:` links still are, as they
+    often open a dialog.
+  - **Retype:** when a way-there click leaves the run on the same page, the fields typed before it that are now empty
+    are typed again ("Fill again, the page cleared it"). On another page nothing is retyped, as the same selectors may
+    name other fields.
+  - Covered by recorder tests in real Chromium and three executor tests replaying the run. Not yet validated by a live run.
+- **Not handled:** the step reviewer still judges only the current step, so it calls a fill on track when earlier
+  fields are visibly empty; the `act` way-there recovery does not keep typed fields across its click.

@@ -59,6 +59,7 @@ import { INVENTORY_SCRIPT, parseRawInventory, toPageInventory, type PageInventor
 import { createInputGenerator, type FieldFacts, type InputGenerator } from "./input-generator";
 import { JUDGE_TEXT_MAX_CHARS, createCriterionJudge, type CriterionJudge } from "./judge";
 import {
+  linkDestination,
   checkElement,
   controlBesideLabel,
   describeElement,
@@ -233,6 +234,11 @@ export interface RecorderPort {
   requiredEmptyFields?(page: Page, submitSelector: string, typedSelectors: readonly string[]): Promise<{ touched: boolean; fields: RequiredField[] }>;
   /** Checks a checkbox or radio (checkElement, KI-062). */
   check?(page: Page, selector: string): Promise<void>;
+  /**
+   * The page a link would load (its resolved href), or null when it loads none: not a link, a fragment-only `#…` or a
+   * `javascript:` link (often a dialog's opener). Absent: a way there is never checked for reloading the page.
+   */
+  linkDestination?(page: Page, selector: string): Promise<string | null>;
   /** Whether a click would land on the element (isHittable, R2). Absent: every element is taken as reachable. */
   hittable?(page: Page, selector: string): Promise<boolean>;
   /** For a checkbox or radio input a click cannot land on, its label a click lands on (hittableLabel, KI-094). */
@@ -271,6 +277,7 @@ export const playwrightRecorder: RecorderPort = {
   value: (page, selector) => fieldValue(page, selector),
   requiredEmptyFields: (page, submit, typed) => requiredEmptyFields(page, submit, typed),
   check: (page, selector) => checkElement(page, selector),
+  linkDestination: (page, selector) => linkDestination(page, selector),
   hittable: (page, selector) => isHittable(page, selector),
   hittableLabel: (page, selector) => hittableLabel(page, selector),
   nearbyControl: (page, selector) => nearbyControl(page, selector),
@@ -571,6 +578,18 @@ const dataKey = (text: string): string =>
     .replace(/[^a-z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .slice(0, 60) || "field";
+
+/** Whether two URLs name the same document: the fragment, which loads nothing, is ignored. */
+const sameDocument = (a: string, b: string): boolean => {
+  try {
+    const [x, y] = [new URL(a), new URL(b)];
+    x.hash = "";
+    y.hash = "";
+    return x.href === y.href;
+  } catch {
+    return false;
+  }
+};
 
 const sameUrl = (a: string, b: string): boolean => {
   try {
@@ -2008,6 +2027,12 @@ class ExplorationRun {
   /** `field`, when given, receives the selector of the element filled. */
   private async fill(step: PlannedStep, provided: string | null, how: "fill" | "select", field?: { selector?: string }): Promise<Attempt> {
     let located = await this.findField(step);
+    // A lookup can miss a field that is there (KI-101). With values already typed on this page, a recovery that clicks
+    // away risks the form: once the page settles, look once more first.
+    if (!located && this.typed.length > 0) {
+      await this.settle();
+      located = await this.findField(step);
+    }
     // No field on this page (e.g. credentials planned on the start page, KI-001): ask once for the way to its form.
     if (!located) {
       if (await this.checkoutSection()) return "final";
@@ -2299,8 +2324,23 @@ class ExplorationRun {
     const instruction = `Find the link or button that opens the page or form with the field for: ${step.description}`;
     const way = await this.locate(step, instruction);
     if (!way) return null;
+    // A link to the page already open opens nothing new; following it only reloads the page and empties the form
+    // being filled (KI-101: the header's Register link on /register).
+    const before = this.url();
+    const destination = await this.recorder.linkDestination?.(this.page, way.element.selector).catch((err: unknown) => {
+      this.rethrowIfFatal(err);
+      return null;
+    });
+    if (destination && sameDocument(destination, before)) return null;
+    const typed = this.typed;
     const clicked = await this.click(step, instruction, way);
     if (clicked !== "ok") return clicked;
+    // Still on the same page, the click may have reset the form (a button that re-renders it): what was typed before
+    // it and is now empty is typed again. On another page the same selectors may name other fields, so not there.
+    if (sameDocument(this.url(), before)) {
+      this.typed = typed;
+      await this.retypeCleared();
+    }
     return this.findField(step);
   }
 

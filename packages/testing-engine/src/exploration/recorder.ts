@@ -271,6 +271,19 @@ export async function hittableAlternative(page: Page, ref: ElementRef): Promise<
 }
 
 /**
+ * The page following a link would load: the resolved href of the link the element is or sits in (KI-101). Null when it
+ * loads none: not inside a link, an empty href, a fragment-only `#…` link or a `javascript:` link, which on many sites
+ * open a dialog or a form on the same page.
+ */
+export async function linkDestination(page: Page, selector: string): Promise<string | null> {
+  return page.locator(selector).first().evaluate((el) => {
+    const a = el.closest("a[href]") as HTMLAnchorElement | null;
+    const raw = a?.getAttribute("href")?.trim() ?? "";
+    return !a || raw === "" || raw.startsWith("#") || /^javascript:/i.test(raw) ? null : a.href;
+  }, undefined, { timeout: 2_000 });
+}
+
+/**
  * For a checkbox or radio input a click cannot land on, the XPath of its label a click would land on (KI-094): a
  * custom-styled control hides the real input (0×0, transparent) and shows its `<label>`, which a visitor clicks. A
  * click on the label toggles the input, and `check()` on it checks the input (Playwright retargets a label to its

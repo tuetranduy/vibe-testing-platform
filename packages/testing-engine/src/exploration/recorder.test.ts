@@ -5,7 +5,7 @@ import { LOCATOR_STRATEGY_ORDER } from "../shared/locator-policy";
 import { captureCheckpoint, captureFact, modeForValueType, readFact } from "./fact-reader";
 import { captureNamedFact, namedFactSubject } from "./named-facts";
 import { CUSTOM_DROPDOWN, MONTHS } from "./custom-dropdown.fixture";
-import { checkElement, controlBesideLabel, describeElement, describeField, elementAction, fieldValue, fillElement, exactNamedControl, hittableAlternative, hittableLabel, isHittable, nearbyControl, reachableNamedControl, recordElement, requiredEmptyFields, selectElementOption } from "./recorder";
+import { checkElement, controlBesideLabel, describeElement, describeField, elementAction, fieldValue, fillElement, exactNamedControl, hittableAlternative, hittableLabel, isHittable, linkDestination, nearbyControl, reachableNamedControl, recordElement, requiredEmptyFields, selectElementOption } from "./recorder";
 
 /**
  * Real Chromium (Playwright's build, launched headless without a proxy) on a static fixture
@@ -671,6 +671,20 @@ describe("hittableLabel (KI-094: a custom checkbox whose input is hidden behind 
   it("anything but a checkbox or radio input: null", async () => {
     await page.setContent(CUSTOM);
     expect(await hittableLabel(page, "#plain")).toBeNull();
+  });
+});
+
+describe("linkDestination (KI-101: a way there that would only reload the page)", () => {
+  it("a link, or an element inside one: the page it loads, resolved against the current page", async () => {
+    await page.setContent('<a id="register" href="/register">Register</a><a id="card" href="https://shop.test/p/1"><span id="inner">Phone</span></a>');
+    expect(await linkDestination(page, "#register")).toBe("http://fixture.test/register");
+    expect(await linkDestination(page, "#inner")).toBe("https://shop.test/p/1");
+  });
+
+  it("a fragment, script or empty link, and anything not in a link: null", async () => {
+    await page.setContent('<a id="hash" href="#">Log in</a><a id="frag" href="#login">Log in</a><a id="js" href="javascript:void(0)">Log in</a>' +
+      '<a id="empty" href="">Here</a><button id="button">Register</button>');
+    for (const id of ["hash", "frag", "js", "empty", "button"]) expect(await linkDestination(page, `#${id}`)).toBeNull();
   });
 });
 

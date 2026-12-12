@@ -2719,6 +2719,111 @@ describe("runExploration (fake explorer)", () => {
     expect(failed.steps.filter((s) => s.kind === "observe").map((s) => s.outcome)).toEqual(["FAILED", "FAILED", "FAILED", "FAILED"]);
   });
 
+  describe("a field lookup that misses on a half-filled form (KI-101)", () => {
+    // demowebshop /register (run_0mxk8wtkd968e2aedc805087a): with the name, email and password typed, the lookup for
+    // Confirm password found nothing although the field was there. The recovery clicked the header's Register link,
+    // which reloaded /register and emptied the form; Register was then clicked on an empty form.
+    const firstName = { selector: "xpath=/html[1]/body[1]/form[1]/input[1]", description: "First name", method: "fill", arguments: [] };
+    const confirm = { selector: "xpath=/html[1]/body[1]/form[1]/input[5]", description: "Confirm password", method: "fill", arguments: [] };
+    const headerLink = { selector: "xpath=/html[1]/body[1]/header[1]/a[1]", description: "Register link", method: "click", arguments: [] };
+    const plan = () => planOf(
+      step("navigate", "Open"),
+      step("fill", "Type a first name into the 'First name' field", { inputRef: { source: "testData", key: "firstName" } }),
+      step("fill", "Type the same password into the 'Confirm password' field", { inputRef: { source: "testData", key: "password" } }),
+    );
+    const testData = { firstName: "Ana", password: "Pw-123456" };
+    const textbox = () => ({ role: "textbox", name: null, text: null });
+
+    it("is tried once more on the page before any recovery", async () => {
+      const { ctx } = fakeCtx({ testData });
+      let missed = false;
+      const session = new FakeSession({
+        observe: (instruction) => {
+          if (instruction.startsWith("Find the link or button")) throw new Error("no recovery expected");
+          if (instruction.includes("First name")) return [firstName];
+          if (!missed) {
+            missed = true;
+            return [];
+          }
+          return [confirm];
+        },
+      });
+      const { recorder, fills } = fakeRecorder({ describe: textbox });
+      const outcome = await runExploration(ctx, { plan: plan(), requirement: requirementWith([]), session, budget: ctx.budgetSignal(1) }, { store: memoryStore().store, recorder });
+      expect(outcome.stopReason).toBe("COMPLETED");
+      expect(summary(outcome.steps)).toEqual([
+        [0, "navigate", "PS-1", "SUCCESS", true],
+        [1, "observe", "PS-2", "SUCCESS", false],
+        [2, "fill", "PS-2", "SUCCESS", true],
+        [3, "observe", "PS-3", "FAILED", false],
+        [4, "observe", "PS-3", "SUCCESS", false],
+        [5, "fill", "PS-3", "SUCCESS", true],
+      ]);
+      expect(fills.map((f) => f.selector)).toEqual([firstName.selector, confirm.selector]);
+    });
+
+    it("never follows a way there that links to the page already open; a link elsewhere is still followed", async () => {
+      const run = async (destination: string) => {
+        const { ctx } = fakeCtx({ testData });
+        const session = new FakeSession({
+          observe: (instruction) => (instruction.startsWith("Find the link or button") ? [headerLink] : instruction.includes("First name") ? [firstName] : []),
+        });
+        const { recorder, fills } = fakeRecorder({ describe: (selector) => (selector === headerLink.selector ? { role: "link", name: "Register", text: "Register" } : textbox()) });
+        recorder.linkDestination = async () => destination;
+        await runExploration(ctx, { plan: plan(), requirement: requirementWith([]), session, budget: ctx.budgetSignal(1) }, { store: memoryStore().store, recorder });
+        return { session, fills };
+      };
+      // The start page, with only a fragment added: following it would reload the form.
+      const same = await run("https://shop.test/products/1#top");
+      expect(same.session.calls.filter((c) => c.op === "actOn")).toEqual([]);
+      expect(same.fills.map((f) => f.selector)).toEqual([firstName.selector]);
+      const elsewhere = await run("https://shop.test/register");
+      expect(elsewhere.session.calls.filter((c) => c.op === "actOn").map((c) => (c.arg as { selector: string }).selector)).toContain(headerLink.selector);
+    });
+
+    it("types again what a way there emptied on the same page, but not after it opened another page", async () => {
+      const run = async (navigates: boolean) => {
+        const { ctx } = fakeCtx({ testData });
+        let opened = false;
+        const button = { ...headerLink, description: "Register button" };
+        const session: FakeSession = new FakeSession({
+          observe: (instruction) =>
+            instruction.startsWith("Find the link or button") ? [button] : instruction.includes("First name") ? [firstName] : opened ? [confirm] : [],
+          actOn: () => {
+            opened = true;
+            values.clear(); // the form re-renders empty
+            if (navigates) session.url = "https://shop.test/login";
+            return {};
+          },
+        });
+        const values = new Map<string, string>();
+        const { recorder, fills } = fakeRecorder({ describe: (selector) => (selector === button.selector ? { role: "button", name: "Register", text: "Register" } : textbox()) });
+        recorder.fill = async (_page, selector, value) => {
+          fills.push({ selector, value });
+          values.set(selector, value);
+        };
+        recorder.value = async (_page, selector) => values.get(selector) ?? "";
+        recorder.linkDestination = async () => null;
+        const outcome = await runExploration(ctx, { plan: plan(), requirement: requirementWith([]), session, budget: ctx.budgetSignal(1) }, { store: memoryStore().store, recorder });
+        return { outcome, fills };
+      };
+      const same = await run(false);
+      expect(same.outcome.stopReason).toBe("COMPLETED");
+      expect(same.fills).toEqual([
+        { selector: firstName.selector, value: "Ana" },
+        { selector: firstName.selector, value: "Ana" },
+        { selector: confirm.selector, value: "Pw-123456" },
+      ]);
+      expect(same.outcome.steps.filter((s) => s.kind === "fill").map((s) => [s.plannedStepId, s.instruction])).toEqual([
+        ["PS-2", "Type a first name into the 'First name' field"],
+        ["PS-2", "Fill again, the page cleared it: Type a first name into the 'First name' field"],
+        ["PS-3", "Type the same password into the 'Confirm password' field"],
+      ]);
+      const elsewhere = await run(true);
+      expect(elsewhere.fills.map((f) => f.selector)).toEqual([firstName.selector, confirm.selector]);
+    });
+  });
+
   it("a secret fill the model finds no field for uses the page's only visible password field (KI-001)", async () => {
     // Flash answered "no element" for "Type the user's password into the password field" on a login page.
     const plan = planOf(step("navigate", "Open"), step("fill", "Type the password into the password field", { inputRef: { source: "secret", key: "password" } }));
