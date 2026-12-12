@@ -8,8 +8,8 @@ describe("discovery.v1 contracts", () => {
     const input = { ...base, targetUrl: "http://127.0.0.1:4599/" };
     expect(DiscoveryInputSchema.parse({ ...input, timeoutSeconds: 10 }).timeoutSeconds).toBe(10);
     expect(DiscoveryInputSchema.safeParse({ ...input, timeoutSeconds: 9 }).success).toBe(false);
-    expect(DiscoveryInputSchema.parse({ ...input, timeoutSeconds: 360, maxAgentSteps: 60 })).toMatchObject({ timeoutSeconds: 360, maxAgentSteps: 60 });
-    expect(DiscoveryInputSchema.safeParse({ ...input, timeoutSeconds: 361 }).success).toBe(false);
+    expect(DiscoveryInputSchema.parse({ ...input, timeoutSeconds: 600, maxAgentSteps: 60 })).toMatchObject({ timeoutSeconds: 600, maxAgentSteps: 60 });
+    expect(DiscoveryInputSchema.safeParse({ ...input, timeoutSeconds: 601 }).success).toBe(false);
     expect(DiscoveryInputSchema.parse({ ...input, maxAgentSteps: 105 }).maxAgentSteps).toBe(105);
   });
 

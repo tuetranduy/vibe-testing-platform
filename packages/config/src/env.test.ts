@@ -89,7 +89,7 @@ describe("loadEnv", () => {
     expect(loadEnv({ ...validEnv, BROWSER_USE_RECOVERY: "off" }).BROWSER_USE_RECOVERY).toBe("off");
     expect(loadEnv({ ...validEnv, BROWSER_USE_RECOVERY: "on" }).BROWSER_USE_RECOVERY).toBe("on");
     expect(() => loadEnv({ ...validEnv, BROWSER_USE_RECOVERY: "yes" })).toThrow(/BROWSER_USE_RECOVERY/);
-    for (const seconds of ["9", "361"]) {
+    for (const seconds of ["9", "601"]) {
       expect(() => loadEnv({ ...validEnv, BROWSER_USE_RECOVERY_SECONDS: seconds })).toThrow(/BROWSER_USE_RECOVERY_SECONDS/);
     }
   });

@@ -158,7 +158,7 @@ describe("simple test setup", () => {
     await user.click(create());
     expect(payload(fetch)).toMatchObject({
       targetUrl, requirement: "Add a product to the cart and check the total.", environment: "staging",
-      options: { autonomousDiscovery: true, discoveryMaxSeconds: 240, autoConfirmCriteria: false, allowDestructiveActions: false },
+      options: { autonomousDiscovery: true, discoveryMaxSeconds: 480, autoConfirmCriteria: false, allowDestructiveActions: false },
     });
     expect(CreateTestRunRequestSchema.safeParse(payload(fetch)).success).toBe(true);
   });

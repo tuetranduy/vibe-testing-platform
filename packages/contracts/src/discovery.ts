@@ -3,8 +3,8 @@ import { HttpUrlSchema } from "./common";
 
 const version = z.literal("discovery.v1");
 const runId = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
-export const DEFAULT_DISCOVERY_SECONDS = 240;
-export const MAX_DISCOVERY_SECONDS = 360;
+export const DEFAULT_DISCOVERY_SECONDS = 480;
+export const MAX_DISCOVERY_SECONDS = 600;
 export const MAX_DISCOVERY_AGENTS = 3;
 // The broker can still be cleaning up after its job deadline.
 const MAX_DISCOVERY_DURATION_MS = (MAX_DISCOVERY_SECONDS + 60) * 1000;

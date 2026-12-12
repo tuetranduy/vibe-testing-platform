@@ -26,7 +26,7 @@ exit   : 0 (a response was written), 143 (CANCELLED by a signal), 2 (invalid req
   `docker_unavailable`, `invalid_request`. `docker_unavailable` means the agent container (or its egress proxy)
   could not be started. A runner that exits while the broker is answering one of its model requests is not an error
   of its own: the broker stops answering and uses the result the runner wrote, else `no_result` (KI-100).
-- A request can set `timeoutSeconds` (10–360, default 240). The agent can make model calls throughout its time budget.
+- A request can set `timeoutSeconds` (10–600, default 480). The agent can make model calls throughout its time budget.
   Older callers can still send `maxAgentSteps`.
   `timeoutSeconds` is the **whole job's** wall-clock budget from receipt: the orphan reaper, container start, the
   agent and result delivery. The agent gets what remains after a 5 s start reserve and a 5 s delivery margin (at

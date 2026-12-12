@@ -56,7 +56,7 @@ Keep tenant recovery disabled until the security review passes and a hosted-mode
    The API answers 422 `RECOVERY_UNAVAILABLE` while its own `BROWSER_USE_RECOVERY` is off. `false` turns the tenant off again.
 
 `scripts/deploy/deploy-worker.sh` deliberately does not pass these variables yet, so a deployed worker keeps the scout off.
-`BROWSER_USE_RECOVERY_SECONDS` (10–360, default 180) limits one scout; the hourly quota and the job slots are discovery's.
+`BROWSER_USE_RECOVERY_SECONDS` (10–600, default 180) limits one scout; the hourly quota and the job slots are discovery's.
 
 ### Known limits
 

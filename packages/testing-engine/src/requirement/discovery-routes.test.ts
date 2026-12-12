@@ -1,4 +1,4 @@
-import { NormalizedRequirementSchema, RunOptionsSchema, type DiscoveryCandidate, type StoredTestRunRequest } from "@platform/contracts";
+import { DEFAULT_DISCOVERY_SECONDS, NormalizedRequirementSchema, RunOptionsSchema, type DiscoveryCandidate, type StoredTestRunRequest } from "@platform/contracts";
 import { FakeTransport, LlmClient } from "@platform/llm";
 import { createRunRedactor } from "@platform/security";
 import { describe, expect, it, vi } from "vitest";
@@ -100,7 +100,7 @@ describe("the analysis of an opted-in written requirement (Phase B)", () => {
     const h = setup(async ({ schemaVersion, runId }) => ({ schemaVersion, runId, status: "COMPLETED", candidates: [SEARCH, CART] }));
     const result = await h.stage(h.ctx);
 
-    expect(h.discover.mock.calls[0]![0]).toMatchObject({ targetUrl: FIXTURE, focus: TEXT, timeoutSeconds: 235 });
+    expect(h.discover.mock.calls[0]![0]).toMatchObject({ targetUrl: FIXTURE, focus: TEXT, timeoutSeconds: DEFAULT_DISCOVERY_SECONDS - 5 });  // the 5 s result grace
     const prompt = h.transport.requests[0]!.messages[0]!.content as string;
     expect(prompt).toContain("<<<ROUTES");
     expect(prompt).toContain("Add tea to the cart");
