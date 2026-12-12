@@ -36,7 +36,7 @@ import type { Page } from "playwright-core";
 import { describe, expect, it, vi } from "vitest";
 import type { ZodType } from "zod";
 import type { EventDraft, StageContext } from "../orchestrator/stages";
-import { pagePath, namedControl, quotedNames, runExploration, type ExplorationStore, type RecorderPort } from "./executor";
+import { fieldLabel, pagePath, namedControl, quotedNames, runExploration, type ExplorationStore, type RecorderPort } from "./executor";
 import type { FieldFacts, InputGenerator, InputRequest } from "./input-generator";
 import type { CriterionJudge, JudgeRequest } from "./judge";
 import { factFromReadings, type FactCaptureInput } from "./fact-reader";
@@ -2464,6 +2464,103 @@ describe("runExploration (fake explorer)", () => {
     expect(order.slice(order.indexOf("early"), order.indexOf("extract") + 1)).toEqual(["early", "screenshot", "extract"]);
     expect(outcome.facts.find((f) => f.key === "bannerShown")).toMatchObject({ value: true, provenance: "DOM_VERIFIED" });
     expect(session.calls.filter((c) => c.op === "extract")[0]?.arg).not.toContain("bannerShown");
+  });
+
+  describe("a slow checkout run (KI-102: demowebshop, run_0mxkbealv80829bdcac3391b2)", () => {
+    const bannerText = "The product has been added to your shopping cart";
+    const banner = { key: "addedBannerText", checkpoint: "after_add", description: "The text of the banner shown after clicking Add to cart", valueType: "string" as const };
+    const bannerCheck = { kind: "text_matches" as const, fact: { key: "addedBannerText", checkpoint: "after_add" }, match: { mode: "equals" as const, value: bannerText, caseSensitive: false } };
+
+    it("reads a banner right after the click, before the step review, and skips the wait for it", async () => {
+      // The site hides its banner 3.5 s after Add to cart; the review's model call came first and the banner was gone.
+      const { ctx } = fakeCtx();
+      const order: string[] = [];
+      const session = new FakeSession({
+        observe: (instruction) => {
+          order.push(`observe:${instruction}`);
+          return [{ selector: "xpath=/html[1]/body[1]/button[1]", description: "Add to cart", method: "click", arguments: [] }];
+        },
+        actOn: () => {
+          order.push("click");
+          return {};
+        },
+        extract: () => {
+          order.push("extract");
+          return {};
+        },
+      });
+      Object.assign(session.page, { frames: () => [{ evaluate: async () => ({ title: "Product", html: "<button>Add to cart</button>", dialogs: [] }) }] });
+      const recorder: RecorderPort = {
+        ...fakeRecorder({ describe: () => ({ role: "button", name: "Add to cart", text: "Add to cart" }) }).recorder,
+        notificationTexts: async () => [],
+        captureEarlyFact: async (_page, request, _criteria, stepId) => {
+          order.push("early");
+          return { key: request.key, checkpoint: request.checkpoint, stepId, value: bannerText, provenance: "DOM_VERIFIED",
+            read: { mode: "text", element: { candidates: [{ strategy: "css", selector: "#bar-notification .content" }], chosenIndex: 0, framePath: [] } } };
+        },
+      };
+      const plan = planOf(
+        step("navigate", "Open"),
+        step("click", "Click the 'Add to cart' button"),
+        step("wait_for", `Wait for the '${bannerText}' banner`),
+        step("capture_checkpoint", "Read the banner", { checkpoint: "after_add" }),
+      );
+      const stepReviewer = { review: async () => {
+        order.push("review");
+        return { verdict: "on_track" as const, observation: "The banner is shown", reason: "The product was added" };
+      } };
+      const outcome = await runExploration(ctx, { plan, requirement: requirementWith([banner], bannerCheck), session, budget: ctx.budgetSignal(1) }, { store: memoryStore().store, recorder, stepReviewer });
+      expect(outcome.stopReason).toBe("COMPLETED");
+      const click = order.indexOf("click");
+      expect(order.indexOf("early")).toBeGreaterThan(click);
+      expect(order.indexOf("early")).toBeLessThan(order.indexOf("review", click));
+      expect(order.filter((o) => o.startsWith("observe:Wait for"))).toEqual([]);
+      expect(order).not.toContain("extract");
+      expect(outcome.facts.find((f) => f.key === "addedBannerText")).toMatchObject({ value: bannerText, provenance: "DOM_VERIFIED" });
+    });
+
+    it("finds a fill's field by its quoted label, a trailing colon allowed, without asking the model", async () => {
+      const { ctx } = fakeCtx({ testData: { firstName: "Ana" } });
+      const field = "xpath=/html[1]/body[1]/form[1]/input[1]";
+      const session = new FakeSession({ observe: () => { throw new Error("no model lookup expected"); } });
+      const { recorder, fills } = fakeRecorder({ describe: () => ({ role: "textbox", name: "First name:", text: null }) });
+      const asked: (string | RegExp)[] = [];
+      recorder.exactControl = async (_page, name) => {
+        asked.push(name);
+        return typeof name !== "string" && name.test("First name:") ? field : null;
+      };
+      const plan = planOf(step("navigate", "Open"), step("fill", "Fill the 'First name' field", { inputRef: { source: "testData", key: "firstName" } }));
+      const outcome = await runExploration(ctx, { plan, requirement: requirementWith([]), session, budget: ctx.budgetSignal(1) }, { store: memoryStore().store, recorder });
+      expect(outcome.stopReason).toBe("COMPLETED");
+      expect(fills).toEqual([{ selector: field, value: "Ana" }]);
+      expect(outcome.steps.filter((s) => s.kind === "observe").map((s) => [s.instruction, s.llm])).toEqual([["By label: Fill the 'First name' field", null]]);
+      const pattern = asked[0] as RegExp;
+      expect(["First name", "first name *", "First name:"].every((n) => pattern.test(n))).toBe(true);
+      expect(["First name of the cardholder", "Last name:"].some((n) => pattern.test(n))).toBe(false);
+    });
+
+    it("the quoted label of a fill: one quoted name before a field word, never a quoted value", () => {
+      expect(fieldLabel("Fill the 'First name' field")).toBe("First name");
+      expect(fieldLabel("Select the option in the 'Country' dropdown")).toBe("Country");
+      expect(fieldLabel("Type the zip into the \"Zip / postal code\" text field")).toBe("Zip / postal code");
+      expect(fieldLabel("Type 'John' into the first name field")).toBeNull();
+      expect(fieldLabel("Click the 'Continue' button")).toBeNull();
+      expect(fieldLabel("Fill the 'Email' field and the 'Phone' field")).toBeNull();
+    });
+
+    it("a reading's element lookup that timed out is not tried a second way", async () => {
+      // The mini-cart list: "Find the list or container" timed out after 72 s, then "Find the element that shows" after 74 s.
+      const items = { key: "miniCartItems", checkpoint: "hover", description: "The items in the mini-cart", valueType: "string_list" as const };
+      const plan = planOf(step("navigate", "Open"), step("capture_checkpoint", "Read the mini-cart", { checkpoint: "hover" }));
+      const lookups = async (fail: () => never | []) => {
+        const { ctx } = fakeCtx();
+        const session = new FakeSession({ observe: fail, extract: () => ({ miniCartItems: ["Build your own expensive computer"] }) });
+        await runExploration(ctx, { plan, requirement: requirementWith([items]), session, budget: ctx.budgetSignal(1) }, { store: memoryStore().store, recorder: fakeRecorder().recorder });
+        return session.calls.filter((c) => c.op === "observe").length;
+      };
+      expect(await lookups(() => { throw new Error("Stagehand observe failed: RPC response timed out: stagehand.observe"); })).toBe(1);
+      expect(await lookups(() => [])).toBe(2);
+    });
   });
 
   it("a list fact's reads say that a message shown in place of the list (e.g. an empty cart) is what it lists (KI-001)", async () => {

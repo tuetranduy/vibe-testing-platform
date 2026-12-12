@@ -1728,3 +1728,32 @@ replanner and way-there prompts (KI-078).
   - Covered by recorder tests in real Chromium and three executor tests replaying the run. Not yet validated by a live run.
 - **Not handled:** the step reviewer still judges only the current step, so it calls a fill on track when earlier
   fields are visibly empty; the `act` way-there recovery does not keep typed fields across its click.
+
+## KI-102 — A guest checkout ran out of exploration time; its banner was read too late
+- **Severity:** High (all three checks INCONCLUSIVE on a flow that worked).
+- **Where:** `packages/testing-engine/src/exploration/executor.ts` (the step loop, `findField`, `checkpoint`) and
+  `early-facts.ts`.
+- **What:** `run_0mxkbealv80829bdcac3391b2` (demowebshop "Build your own expensive computer", guest checkout,
+  deepseek-v4-pro). Exploration used its whole budget (60 % of the 1800 s run, 1080 s) and stopped on
+  /checkout/completed after reading the page, before the checkpoint was saved: AC-3 `EXPLORATION_BUDGET_EXHAUSTED`. The
+  rerun was then skipped, so AC-2 (the mini-cart, passed on a model reading with no DOM read) became
+  `UNVERIFIED_EVIDENCE`. AC-1: the site shows "The product has been added to your shopping cart" in
+  `<div id="bar-notification">` (no alert role) and hides it after 3.5 s. The early capture needs a notification word
+  (the requirement says "banner") and an alert-role container, and ran after the step review's model call; by the
+  checkpoint the banner was gone (`FACT_NOT_OBSERVED`). Where the time went: model element lookups 536 s (the eight
+  checkout fields 12–44 s each, 227 s; the mini-cart's two lookups timed out at 72 s and 74 s), four replans about
+  210 s, about 5 s after each action.
+- **Resolved (2026-12-12, working tree):**
+  - **Banner:** "banner" and "snackbar" count as notification words, and containers named by class or id
+    (`notification`, `toast`, `snackbar`, `alert`, `banner`, `flash-message`) count as notifications. The next
+    checkpoint's notifications are read right after the action, before the step review.
+  - **Wait:** a wait step is skipped when the early capture already took every reading its checkpoint asks for.
+  - **Fields by label:** a fill or select whose description quotes its field's label ("Fill the 'First name' field")
+    finds the one reachable field with that accessible name, a trailing ":" or "*" allowed, without a model call
+    ("By label:"); the explorer is asked when there is not exactly one.
+  - **Timeouts:** a reading's element lookup that timed out is not tried a second way.
+  - Together about 6 of the run's 18 exploration minutes. Covered by early-facts tests in Chromium and executor tests.
+    Not yet validated by a live run.
+- **Not handled:** replans on every new page (`refineArrival`) and the per-action review still cost about a minute per
+  page on a slow model; discovery (6.3 min, 1.6M tokens on deepseek-v4-pro) and planning (2 min) count against the
+  analysis, not the exploration budget.

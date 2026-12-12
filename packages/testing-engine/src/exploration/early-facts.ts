@@ -6,13 +6,20 @@ import { namedFactSubject } from "./named-facts";
 
 /** Read the literal the user asks a notification to show; model paraphrases are not the authority. */
 function notificationLiteral(source: string): string | null {
-  const named = /\b(?:popup|pop-up|toast|notification|alert|dialog|message)\s+(?:(?:that\s+(?:says|reads)|saying|reading|showing|(?:with\s+)?(?:the\s+)?(?:text|message))\s+)?([^\r\n]+?)\s+(?:(?:should|must|will)\s+(?:be\s+)?(?:displayed|shown|visible|appear)|(?:is|becomes)\s+(?:displayed|shown|visible))\b/i.exec(source)?.[1];
+  const named = /\b(?:popup|pop-up|toast|notification|alert|dialog|message|banner|snackbar)\s+(?:(?:that\s+(?:says|reads)|saying|reading|showing|(?:with\s+)?(?:the\s+)?(?:text|message))\s+)?([^\r\n]+?)\s+(?:(?:should|must|will)\s+(?:be\s+)?(?:displayed|shown|visible|appear)|(?:is|becomes)\s+(?:displayed|shown|visible))\b/i.exec(source)?.[1];
   const quoted = [...source.matchAll(/["“]([^"”]{3,200})["”]/g)].map((m) => m[1]!);
   const literal = named?.trim().replace(/^["'“‘]|["'”’]$/g, "") ?? (quoted.length === 1 ? quoted[0] : null);
   return literal && literal.length >= 3 && literal.length <= 200 ? literal : null;
 }
 
-const NOTIFICATION_WORD = /\b(?:popup|pop-up|toast|notification|alert|dialog|message)\b/i;
+const NOTIFICATION_WORD = /\b(?:popup|pop-up|toast|notification|alert|dialog|message|banner|snackbar)\b/i;
+
+/**
+ * Where a page shows notifications: alert / status / dialog roles and live regions, and the containers sites build
+ * without them, named by class or id (KI-102: nopCommerce's `<div id="bar-notification" class="bar-notification">`).
+ */
+const NOTIFICATION_CONTAINERS = '[role="alert"], [role="status"], [role="alertdialog"], [role="dialog"], [aria-live="polite"], [aria-live="assertive"], dialog[open], '
+  + '[class*="notification" i], [id*="notification" i], [class*="toast" i], [id*="toast" i], [class*="snackbar" i], [class*="alert" i], [class*="flash-message" i], [class*="banner" i]';
 
 /**
  * Where a page shows notifications: alert / status / dialog roles, live regions and open dialogs. A string, run in the
@@ -20,7 +27,7 @@ const NOTIFICATION_WORD = /\b(?:popup|pop-up|toast|notification|alert|dialog|mes
  * Returns the innermost visible ones with text, as [element, collapsed text]; the caller maps the elements.
  */
 const NOTIFICATIONS_SCRIPT = String.raw`(() => {
-  const all = Array.from(document.querySelectorAll('[role="alert"], [role="status"], [role="alertdialog"], [role="dialog"], [aria-live="polite"], [aria-live="assertive"], dialog[open]'));
+  const all = Array.from(document.querySelectorAll(${JSON.stringify(NOTIFICATION_CONTAINERS)}));
   const shown = all.filter((el) => {
     const box = el.getBoundingClientRect();
     const style = getComputedStyle(el);
@@ -117,7 +124,7 @@ export async function captureEarlyNotificationFact(
   }
   if (await locator.count() !== 1) return null;
   // A matching product title or ordinary paragraph is not evidence of a popup/notification.
-  if (!await locator.evaluate((el) => Boolean(el.closest('[role="alert"], [role="status"], [role="dialog"], [role="alertdialog"], [aria-live="polite"], [aria-live="assertive"]')))) return null;
+  if (!await locator.evaluate((el, containers) => Boolean(el.closest(containers)), NOTIFICATION_CONTAINERS)) return null;
   const handle = await locator.elementHandle();
   if (!handle) return null;
   try {

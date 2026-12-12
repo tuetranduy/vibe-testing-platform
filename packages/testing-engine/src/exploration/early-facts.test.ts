@@ -56,6 +56,37 @@ describe("early notification evidence", () => {
     expect(await captureEarlyNotificationFact(page, request, [], "step_cp")).toBeNull();
   });
 
+  describe("a banner a site builds without an alert role (KI-102: demowebshop's bar notification)", () => {
+    // nopCommerce: <div id="bar-notification" class="bar-notification">, shown after Add to cart and hidden after 3.5 s.
+    const BAR = '<div id="bar-notification" class="bar-notification success"><p class="content">The product has been added to your shopping cart</p><span class="close" title="Close"></span></div>';
+    const bannerText: FactRequest = { key: "addedBannerText", checkpoint: "after_add", valueType: "string",
+      description: "The text of the banner shown after clicking Add to cart on the product page." };
+    const checks: AcceptanceCriterion[] = [{ id: "AC-1",
+      sourceText: 'add to cart and verify "The product has been added to your shopping cart" banner displayed',
+      statement: 'After adding the configured product to the cart, the banner with text "The product has been added to your shopping cart" is displayed.',
+      expectedOutcome: { kind: "text_matches", fact: { key: "addedBannerText", checkpoint: "after_add" },
+        match: { mode: "equals", value: "The product has been added to your shopping cart", caseSensitive: false } },
+      preconditions: [], critical: true, ambiguity: null }];
+
+    it("reads the quoted text from the banner while it is shown", async () => {
+      await page.setContent(`<button onclick="setTimeout(() => document.body.insertAdjacentHTML('afterbegin', ${JSON.stringify(BAR).replace(/"/g, "&quot;")}), 150)">Add to cart</button>`);
+      await page.getByRole("button", { name: "Add to cart", exact: true }).click();
+      expect(await captureEarlyNotificationFact(page, bannerText, checks, "step_cp"))
+        .toMatchObject({ value: "The product has been added to your shopping cart", provenance: "DOM_VERIFIED", read: { mode: "text" } });
+    });
+
+    it("reads the one that appeared without a quoted text, and still ignores the text outside a notification", async () => {
+      const unquoted = [{ ...checks[0]!, sourceText: "add to cart and verify the banner is displayed", statement: "A banner is displayed after adding to cart." }];
+      await page.setContent(`<button onclick="setTimeout(() => document.body.insertAdjacentHTML('afterbegin', ${JSON.stringify(BAR).replace(/"/g, "&quot;")}), 150)">Add to cart</button>`);
+      const before = await notificationTexts(page);
+      await page.getByRole("button", { name: "Add to cart", exact: true }).click();
+      expect(await captureEarlyNotificationFact(page, bannerText, unquoted, "step_cp", before))
+        .toMatchObject({ value: "The product has been added to your shopping cart", provenance: "DOM_VERIFIED" });
+      await page.setContent('<p>The product has been added to your shopping cart</p>');
+      expect(await captureEarlyNotificationFact(page, bannerText, checks, "step_cp")).toBeNull();
+    });
+  });
+
   describe("a notification the requirement names without its text (KI-059: frontends-demo's toast)", () => {
     const TOAST = `<div role="alert" data-testid="toast"><div class="icon"></div>
       <div class="message">ADELAIDE 2 has been added to cart.</div><button><span class="sr-only">Close</span>x</button></div>`;

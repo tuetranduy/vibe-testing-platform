@@ -642,6 +642,20 @@ export function namedControl(description: string): { name: string; roles: readon
   return { name, roles: CONTROL_ROLES[word] ?? ANY_CONTROL };
 }
 
+/** The roles of a field a fill or select types into or chooses in. */
+const FIELD_ROLES = ["textbox", "combobox", "searchbox", "spinbutton", "listbox"] as const;
+
+/**
+ * The label a fill step quotes for its field: the one quoted name followed by "field", "box", "input", "dropdown" and
+ * the like ("Fill the 'First name' field", "Select the option in the 'Country' dropdown"). Null when there is none, or
+ * more than one: a quoted value ("Type 'John' into the 'First name' field") is not the label (KI-102).
+ */
+export function fieldLabel(description: string): string | null {
+  const labels = [...description.matchAll(/(?:^|[\s(])['"‘“]([^'"‘’“”]{1,60})['"’”]\s+(?:text\s+|input\s+|drop-?down\s+)?(?:field|box|input|dropdown|drop-down|select|textbox|textarea|combo\s?box|list)\b/giu)]
+    .map((m) => m[1]!.trim()).filter((label) => label !== "");
+  return labels.length === 1 ? labels[0]! : null;
+}
+
 /** The names a step's description quotes: 'Grills', "New User", ‘Sign in’ (R3). */
 export function quotedNames(description: string): string[] {
   const names: string[] = [];
@@ -814,6 +828,8 @@ class ExplorationRun {
   private pendingReview: ExplorationStep[] | null = null;
   /** Each replanned scenario's steps as exploration ran them (2026-11-19). */
   private readonly revised = new Map<string, PlannedStep[]>();
+  /** Whether the last explorer lookup failed by timing out (KI-102). */
+  private locateTimedOut = false;
   private readonly earlyCheckpoints = new Map<string, { stepId: string; facts: Map<string, ObservedFact>; artifacts: string[] | null }>();
 
   constructor(
@@ -963,6 +979,12 @@ class ExplorationRun {
       }
       let step = planned[i]!;
       this.startPlanned();
+      // Every reading the coming checkpoint asks for was taken as its notification appeared (KI-102): a wait for that
+      // notification can only fail now that it has gone (demowebshop hides its banner after 3.5 s).
+      if (step.kind === "wait_for" && this.checkpointCaptured(planned.slice(i + 1).find((s) => s.kind !== "wait_for"))) {
+        await this.judgeCriteria(step, judgeAfter.get(step.id) ?? []);
+        continue;
+      }
       // A model-backed wait may outlast a toast. Capture the next checkpoint's notifications as
       // soon as its preceding action succeeds, provided no other action intervenes.
       const next = step.kind !== "wait_for" && step.kind !== "capture_checkpoint"
@@ -982,6 +1004,8 @@ class ExplorationRun {
         if (this.stepReviewer && step.kind !== "wait_for" && step.kind !== "capture_checkpoint") this.pendingReview = [];
         try {
           await this.executePlanned(step);
+          // Before the step review's model call: a notification may be gone within seconds (KI-102).
+          if (next?.kind === "capture_checkpoint") await this.captureEarly(next, before);
           review = await this.reviewAction(step, planned.slice(0, i), planned.slice(i + 1));
         } finally { await this.flushReview(); }
       } catch (err) {
@@ -1017,10 +1041,8 @@ class ExplorationRun {
           continue;
         }
       }
-      if (next?.kind === "capture_checkpoint") {
-        const early = await this.readEarlyCheckpoint(next, newStepId(), before);
-        if (early.facts.size > 0) this.earlyCheckpoints.set(next.id, early);
-      }
+      // A step the scout replaced did not pass through the capture above.
+      if (next?.kind === "capture_checkpoint" && !this.earlyCheckpoints.has(next.id)) await this.captureEarly(next, before);
       await this.judgeCriteria(step, judgeAfter.get(step.id) ?? []);
     }
     await this.judgeCriteria(null, judgeAfter.get(null) ?? []);
@@ -2310,6 +2332,8 @@ class ExplorationRun {
 
   /** The fill's field: the explorer's answer, else, for a secret, the page's only visible password field (KI-001). */
   private async findField(step: PlannedStep): Promise<Located | null> {
+    const labelled = await this.byFieldLabel(step);
+    if (labelled) return labelled;
     const located = await this.locate(step, step.description);
     if (located || step.inputRef?.source !== "secret") return located;
     return this.onlyPasswordField(step);
@@ -2399,6 +2423,21 @@ class ExplorationRun {
     return { stepId, facts, artifacts };
   }
 
+  /** The next checkpoint's notifications, read right after the action that may show them (KI-059, KI-102). */
+  private async captureEarly(next: PlannedStep, before: readonly string[] | null): Promise<void> {
+    const early = await this.readEarlyCheckpoint(next, newStepId(), before);
+    if (early.facts.size > 0) this.earlyCheckpoints.set(next.id, early);
+  }
+
+  /** Whether every reading a checkpoint step asks for was already taken early. */
+  private checkpointCaptured(step: PlannedStep | undefined): boolean {
+    if (step?.kind !== "capture_checkpoint" || !step.checkpoint) return false;
+    const early = this.earlyCheckpoints.get(step.id);
+    if (!early) return false;
+    const requests = this.input.requirement.facts.filter((f) => f.checkpoint === step.checkpoint);
+    return requests.length > 0 && requests.every((r) => early.facts.has(r.key));
+  }
+
   private scoutFact(fact: ObservedFact): ObservedFact {
     return this.scoutMayHaveChangedSite ? { ...fact, affectedByRecoveryScout: true } : fact;
   }
@@ -2441,9 +2480,11 @@ class ExplorationRun {
       const mode = this.modeFor(request);
       let element: ElementRef | null = null;
       if (mode) {
+        this.locateTimedOut = false;
         element = (await this.locate(step, this.locateInstruction(request)))?.ref ?? null;
-        // A list's container not found: once more, as the element that shows it (KI-001).
-        if (!element && request.valueType === "string_list") element = (await this.locate(step, `Find the element that shows: ${request.description}`))?.ref ?? null;
+        // A list's container not found: once more, as the element that shows it (KI-001). Not after the explorer timed
+        // out: a second lookup on the same page only times out again (KI-102: 72 s and 74 s on demowebshop's mini-cart).
+        if (!element && request.valueType === "string_list" && !this.locateTimedOut) element = (await this.locate(step, `Find the element that shows: ${request.description}`))?.ref ?? null;
       }
       const capture = (modelValue: FactValue) =>
         this.recorder.captureFact(this.page, { key: request.key, checkpoint, stepId, modelValue, element, mode, description: request.description }).catch((err: unknown) => {
@@ -2658,6 +2699,7 @@ class ExplorationRun {
     } catch (err) {
       this.rethrowIfFatal(err);
       await this.record({ ...base, outcome: "FAILED", error: firstLine(err) });
+      if (/\btimed out\b/i.test(firstLine(err))) this.locateTimedOut = true;
       // The explorer lost the page for a moment (KI-051): not "nothing here", which would start a recovery that
       // navigates away. Once the page settles, look once more.
       if (err instanceof ExplorerTransientError && !retried) {
@@ -2921,6 +2963,31 @@ class ExplorationRun {
       await this.reserve();
       await this.record({ plannedStepId: step.id, kind: "observe", instruction: `By name: ${step.description}`, element: located.ref, urlBefore, outcome: "SUCCESS", startedAt, llm: null });
       return located;
+    } catch (err) {
+      this.rethrowIfFatal(err);
+      return null;
+    }
+  }
+
+  /**
+   * The field a fill step names by its label ("Fill the 'First name' field", "Select the option in the 'Country'
+   * dropdown"), when exactly one reachable field has that accessible name, a trailing ":" or "*" allowed (KI-102: each
+   * model lookup took 12–44 s on demowebshop's checkout). Recorded as an `observe` with no model usage; null otherwise
+   * (the explorer is asked then).
+   */
+  private async byFieldLabel(step: PlannedStep): Promise<Located | null> {
+    const label = fieldLabel(step.description);
+    if (!label || !this.recorder.exactControl) return null;
+    const startedAt = this.ctx.now();
+    const urlBefore = this.url();
+    try {
+      const name = new RegExp(`^\\s*${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*[:*]?\\s*\\*?\\s*$`, "iu");
+      const selector = await this.recorder.exactControl(this.page, name, FIELD_ROLES);
+      if (!selector) return null;
+      const [ref, info] = await Promise.all([this.recorder.record(this.page, selector), this.recorder.describe(this.page, selector)]);
+      await this.reserve();
+      await this.record({ plannedStepId: step.id, kind: "observe", instruction: `By label: ${step.description}`, element: ref, urlBefore, outcome: "SUCCESS", startedAt, llm: null });
+      return { element: { selector, description: label, method: "fill", arguments: [] }, ref, info };
     } catch (err) {
       this.rethrowIfFatal(err);
       return null;
