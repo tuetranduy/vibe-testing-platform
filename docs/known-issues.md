@@ -1687,3 +1687,21 @@ replanner and way-there prompts (KI-078).
   Not yet validated by a live run.
 - **Not handled:** a route that makes no request at all, or a page whose referrer policy omits the path, stays
   ungrounded.
+
+## KI-100 — A Browser Use job that ran out of time during a model call was reported as "Docker unavailable"
+- **Severity:** Medium (the run says "Browser Use was unavailable" while Docker was fine; the real outcome, a
+  timeout, was hidden and its result frame discarded; the run falls back to the survey as before).
+- **Where:** `apps/browser-use-discovery/src/discovery_service/launcher.py` (`Session._serve`, `discover()`, `recover()`).
+- **What:** `run_0mxhbynw156f43a357a0af1c2` (sample-app-mu-ivory.vercel.app, deepseek-flash): the agent ran 48 steps,
+  then one model call took 42 s. The runner's own timeout (the 240 s budget minus 10 s) fell inside that call; it wrote
+  its `timeout` result and exited. When the call returned, the broker's `model_response` met the closed pipe
+  (`ConnectionResetError`, logged as `discovery.model_error` on the job service), its `model_error` reply met it again,
+  and the uncaught `OSError` reached `discover()`, which maps every `OSError` to `FAILED / docker_unavailable`.
+- **Resolved (2026-12-12, working tree):** a reply that meets a closed runner pipe marks the runner gone
+  (`discovery.runner_gone`); the broker stops answering (and spends no further model calls) but keeps reading the
+  container's output, so a result already written is used (`PARTIAL / timeout` here) and otherwise the job is
+  `FAILED / no_result`. `docker_unavailable` now means the container or its egress could not be started. Discovery and
+  recovery share the path. Covered by launcher unit tests that close the pipe during a slow model call. Not yet
+  validated by a live run.
+- **Not handled:** the underlying budget: 240 s was not enough for this register-then-login site on deepseek-flash, so
+  the job still ends without ideas; a longer `discoveryMaxSeconds` or a faster model is the lever.

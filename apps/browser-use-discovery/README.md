@@ -23,7 +23,9 @@ exit   : 0 (a response was written), 143 (CANCELLED by a signal), 2 (invalid req
 - Browser Use runs with `judge=False`, `web_search=False`, `use_vision=False` and no `sensitive_data`.
 - `reason` is a code, never text from a page or provider: `ok`, `no_valid_candidates`, `timeout`, `max_steps`,
   `hard_deadline`, `cancelled`, `agent_error`, `no_result`, `target_not_allowed`, `model_not_configured`,
-  `docker_unavailable`, `invalid_request`.
+  `docker_unavailable`, `invalid_request`. `docker_unavailable` means the agent container (or its egress proxy)
+  could not be started. A runner that exits while the broker is answering one of its model requests is not an error
+  of its own: the broker stops answering and uses the result the runner wrote, else `no_result` (KI-100).
 - A request can set `timeoutSeconds` (10–360, default 240). The agent can make model calls throughout its time budget.
   Older callers can still send `maxAgentSteps`.
   `timeoutSeconds` is the **whole job's** wall-clock budget from receipt: the orphan reaper, container start, the

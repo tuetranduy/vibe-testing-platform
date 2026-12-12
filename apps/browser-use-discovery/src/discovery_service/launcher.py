@@ -425,6 +425,7 @@ class Session:
         self.peak_memory: int | None = None  # host-sampled peak of this job's agent container
         self.on_progress = on_progress
         self.agent_started = False
+        self.runner_gone = False  # its stdin closed while a model request was in flight
         self.proxy_write_count: int | None = None
         self.proxy_count_collected = False
         self.redact_model = recovery_redactions(request, target, include_values=True) if isinstance(request, RecoveryRequest) else None
@@ -459,6 +460,17 @@ class Session:
         assert self.proc and self.proc.stdin
         self.proc.stdin.write(encode_frame(kind, **fields))
         await self.proc.stdin.drain()
+
+    async def _reply(self, kind: str, fields: dict[str, Any]) -> None:
+        """Answer a model request. The runner may have exited while the model was answering (its own timeout falls
+        inside a slow model call): its stdin is then closed, but a result it wrote first is still in our stdout
+        buffer. So a closed pipe is not an error here: stop answering and keep reading until the result or EOF.
+        Before this, the OSError escaped and discover() reported FAILED / docker_unavailable."""
+        try:
+            await self._send(kind, **fields)
+        except (OSError, RuntimeError):  # ConnectionResetError / BrokenPipeError; RuntimeError: transport closed
+            self.runner_gone = True
+            diag('discovery.runner_gone', runId=self.request.runId)
 
     def agent_timeout(self) -> float:
         if self.deadline is None:
@@ -514,17 +526,20 @@ class Session:
                 if not isinstance(rid, int):
                     self.violations += 1
                     continue
+                if self.runner_gone:
+                    continue  # nobody is left to answer: do not spend a model call on it
+                reply: tuple[str, dict[str, Any]]
                 try:
                     payload = frame.get('payload')
                     if self.redact_model:
                         payload = self.redact_model(payload)
-                    payload = await self.broker.handle(payload)
-                    await self._send('model_response', id=rid, payload=payload)
+                    reply = ('model_response', {'id': rid, 'payload': await self.broker.handle(payload)})
                 except (BrokerRefused, FrameError) as e:
-                    await self._send('model_error', id=rid, message=str(e)[:120])
+                    reply = ('model_error', {'id': rid, 'message': str(e)[:120]})
                 except Exception as e:  # noqa: BLE001 - provider error: a code only, the agent may retry within budget
                     diag('discovery.model_error', runId=self.request.runId, code=type(e).__name__[:60])
-                    await self._send('model_error', id=rid, message='model request failed')
+                    reply = ('model_error', {'id': rid, 'message': 'model request failed'})
+                await self._reply(*reply)
             elif kind == 'progress':
                 steps = frame.get('steps')
                 if type(steps) is int and self.steps < steps <= self.broker.requests + 1:

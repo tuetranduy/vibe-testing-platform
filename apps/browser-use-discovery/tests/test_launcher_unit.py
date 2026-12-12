@@ -318,6 +318,57 @@ def test_recover_maps_agent_timeout_to_timeout_reason(tmp_path):
     assert response.wire()['schemaVersion'] == 'recovery.v1'
 
 
+def _container_gone_during_model_call(tmp_path, monkeypatch, result: dict | None):
+    """A docker stand-in whose runner asks for a model reply, then (its own timeout reached) writes its result, if
+    any, and exits while the broker is still waiting on the model. The broker's reply then meets a closed pipe
+    (ConnectionResetError in production, run_0mxhbynw156f43a357a0af1c2)."""
+    from discovery_service.broker import Broker
+    from discovery_service.protocol import encode_frame
+
+    frames = encode_frame('model_request', id=1, payload={'messages': []})
+    if result is not None:
+        frames += encode_frame('result', result=result)
+    (tmp_path / 'frames').write_bytes(frames)
+    replied = tmp_path / 'replied'
+
+    async def slow_model(self, payload):
+        await asyncio.sleep(0.5)  # the container exits meanwhile
+        replied.write_text('1')
+        return {'ok': True}
+
+    monkeypatch.setattr(Broker, 'handle', slow_model)
+    return _fake_docker(tmp_path, f'if [ "$1" = run ]; then IFS= read -r line; cat {tmp_path / "frames"}; fi\nexit 0\n'), replied
+
+
+def test_a_container_that_exits_during_a_model_call_reports_its_timeout_not_docker(tmp_path, monkeypatch):
+    docker, replied = _container_gone_during_model_call(tmp_path, monkeypatch, {'status': 'timeout', 'steps': 48})
+    cfg = Config('http://127.0.0.1:4599/', 'scripted', docker=docker)
+    request = DiscoveryRequest(schemaVersion='discovery.v1', runId='r1', targetUrl=cfg.fixture_url)
+    response, stats = asyncio.run(discover(request, cfg))
+    assert replied.exists()  # the reply really went to a closed pipe
+    assert response.status == 'PARTIAL' and response.reason == 'timeout' and stats['reason'] == 'timeout', stats
+    assert stats['cleanup'] == 'ok'
+
+
+def test_a_container_that_exits_during_a_model_call_without_a_result_is_no_result(tmp_path, monkeypatch):
+    docker, replied = _container_gone_during_model_call(tmp_path, monkeypatch, None)
+    cfg = Config('http://127.0.0.1:4599/', 'scripted', docker=docker)
+    request = DiscoveryRequest(schemaVersion='discovery.v1', runId='r1', targetUrl=cfg.fixture_url)
+    response, stats = asyncio.run(discover(request, cfg))
+    assert replied.exists()
+    assert response.status == 'FAILED' and stats['reason'] == 'no_result', stats
+
+
+def test_a_recovery_container_that_exits_during_a_model_call_reports_its_timeout(tmp_path, monkeypatch):
+    from discovery_service.launcher import recover
+
+    docker, replied = _container_gone_during_model_call(tmp_path, monkeypatch, {'status': 'timeout', 'steps': 3})
+    cfg = Config('http://127.0.0.1:4599/', 'scripted', docker=docker)
+    response, stats = asyncio.run(recover(_recovery_request(), cfg))
+    assert replied.exists()
+    assert response.status == 'PARTIAL' and response.reason == 'timeout' and stats['reason'] == 'timeout', stats
+
+
 def _found(*controls):
     return {'status': 'completed', 'success': True, 'steps': 4, 'output': {
         'outcome': 'found', 'reached': 'The order summary', 'reason': None, 'note': None,
