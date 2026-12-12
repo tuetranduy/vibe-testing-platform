@@ -103,6 +103,20 @@ reason code and whether a broker job was attempted, including on a worker that c
 | `FAILED` | The broker or transport failed (`broker_unavailable`, `invalid_result`, `agent_error`, `no_result`, …) | yes |
 | `CANCELLED` | The broker stopped an active job, or the tenant disabled discovery while it was running (`tenant_disabled`) | yes |
 
+When the agent finishes, its statistics also record how many candidates it returned (`agentCandidates`) and why the
+broker dropped each one it did not pass on (`droppedByReason`):
+- `invalid_fields`: a field is missing or too short.
+- `duplicate`: the title repeats another candidate's.
+- `path_invalid`: no relevant path is a bare path; a full URL counts as invalid.
+- `path_not_observed`: the paths are valid, but the browser never opened them.
+- `unsafe_text`: attack or deletion wording, or a credential value.
+- `over_limit`: past the 12-candidate cap.
+- `agent_unsuccessful`: valid, but the agent reported its task as not done.
+
+On a live site, sign-up and sign-in wording is allowed. A password value is not, such as `password: x`, `password is
+Hunter2`, a quoted value or an `email:secret` pair. The agent may sign in only with an account it registered earlier
+in the same job using test data.
+
 Discovery gets its own time allowance during the survey or requirement analysis, independent of Stagehand execution. An administrator
 can select **Disable Browser Use** for the current tenant. New opted-in requests are refused. Queued runs that have
 yet to start Browser Use continue with standard suggestions. During discovery, the worker checks the flag every

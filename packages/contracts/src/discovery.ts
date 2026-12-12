@@ -120,6 +120,11 @@ export const DiscoveryEgressReasonSchema = z.enum([
   // Live interaction: unsupported methods, protocol upgrades, failed interception and the rate limit.
   "method_denied", "upgrade_denied", "tls_error", "rate_limited",
 ]);
+/** Why the broker dropped one of the agent's candidates (one code per dropped candidate). */
+export const DiscoveryDropReasonSchema = z.enum([
+  "invalid_fields", "duplicate", "path_invalid", "path_not_observed", "unsafe_text", "over_limit", "agent_unsuccessful",
+]);
+export type DiscoveryDropReason = z.infer<typeof DiscoveryDropReasonSchema>;
 
 /** What the Python broker reports. */
 export const DiscoveryStatusSchema = z.enum(["COMPLETED", "PARTIAL", "BLOCKED", "FAILED", "CANCELLED"]);
@@ -156,6 +161,12 @@ export const DiscoveryStatisticsSchema = z.strictObject({
   /** Proxy mode only: requests the job's egress proxy refused, in total and by reason code. Null in bundled mode. */
   blockedDestinations: z.number().int().min(0).max(100_000).nullable().optional(),
   blockedByReason: z.partialRecord(DiscoveryEgressReasonSchema, z.number().int().min(0).max(100_000)).nullable().optional(),
+  /**
+   * Jobs whose agent finished: the candidates it returned (the broker reads at most 50 per agent) and why the broker
+   * dropped the ones it did. Null when there was no agent output to read.
+   */
+  agentCandidates: z.number().int().min(0).max(50 * MAX_DISCOVERY_AGENTS).nullable().optional(),
+  droppedByReason: z.partialRecord(DiscoveryDropReasonSchema, z.number().int().min(0).max(50 * MAX_DISCOVERY_AGENTS)).nullable().optional(),
 });
 export const DiscoverySummarySchema = z.strictObject({
   status: DiscoveryOutcomeStatusSchema,

@@ -55,6 +55,7 @@ from discovery_service.protocol import (
     encode_frame,
     parse_job,
     clean_focus,
+    raw_candidates,
     sanitize_candidates,
     sanitize_findings,
     sanitize_route,
@@ -661,14 +662,18 @@ def scoped_paths(known: frozenset[str], start_path: str) -> frozenset[str]:
     return frozenset(path for path in known if path.startswith(scope))
 
 
-def to_response(run_id: str, outcome: dict[str, Any] | None, known: frozenset[str], *, live: bool = False) -> tuple[DiscoveryResponse, str]:
+def to_response(run_id: str, outcome: dict[str, Any] | None, known: frozenset[str], *, live: bool = False,
+                drops: dict[str, int] | None = None) -> tuple[DiscoveryResponse, str]:
+    """``drops`` (completed jobs only) collects why each of the agent's candidates was not returned."""
     if outcome is None:
         return DiscoveryResponse(runId=run_id, status='FAILED', reason='no_result'), 'no_result'
     status = outcome.get('status')
     if status == 'cancelled':
         return DiscoveryResponse(runId=run_id, status='CANCELLED', reason='cancelled'), 'cancelled'
     if status == 'completed':
-        candidates = sanitize_candidates(outcome.get('output'), known, live=live)
+        candidates = sanitize_candidates(outcome.get('output'), known, live=live, drops=drops)
+        if outcome.get('success') is False and candidates and drops is not None:
+            drops['agent_unsuccessful'] = drops.get('agent_unsuccessful', 0) + len(candidates)
         if outcome.get('success') is False or not candidates:
             return DiscoveryResponse(runId=run_id, status='PARTIAL', reason='no_valid_candidates'), 'no_valid_candidates'
         findings = sanitize_findings(outcome.get('output'), known, live=live)
@@ -770,11 +775,15 @@ async def discover(request: DiscoveryRequest, cfg: Config, model: Any = None,
     known = (frozenset(page.path for page in request.snapshot) if request.snapshot
              else session.pages | {target.path} if target.live
              else scoped_paths(fixture_paths(SITE_DIR), target.path))
-    response, reason = to_response(request.runId, outcome, known, live=target.live)
+    drops: dict[str, int] = {}
+    response, reason = to_response(request.runId, outcome, known, live=target.live, drops=drops)
     if deadline_hit:
         reason = response.reason = 'hard_deadline'
     statistics = _statistics(session, broker, outcome, started,
                              zero_cost=model is None and not request.model and is_zero_cost(cfg.model))
+    if outcome is not None and outcome.get('status') == 'completed' and not deadline_hit:
+        statistics.agentCandidates = len(raw_candidates(outcome.get('output')))
+        statistics.droppedByReason = drops
     response.statistics = statistics
     return response, _stats(reason, statistics, session, target)
 

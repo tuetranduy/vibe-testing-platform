@@ -7,6 +7,7 @@ from discovery_service.launcher import SITE_DIR, to_response
 from discovery_service.protocol import (
     MAX_CANDIDATES,
     DiscoveryResponse,
+    DiscoveryStatistics,
     FrameError,
     decode_frame,
     encode_frame,
@@ -137,8 +138,60 @@ def test_live_discovery_can_report_an_observed_registration_route():
     paths = frozenset({'/register'})
     assert sanitize_candidates([registration], paths) == []
     assert sanitize_candidates([registration], paths, live=True)[0].relevantPaths == ['/register']
-    with_credentials = {**registration, 'rationale': 'The page showed a password with a secret value.'}
+    with_credentials = {**registration, 'rationale': 'The page accepted the password Hunter2! on submit.'}
     assert sanitize_candidates([with_credentials], paths, live=True) == []
+
+
+def test_live_discovery_can_report_a_register_then_sign_in_route():
+    paths = frozenset({'/register', '/login'})
+    flow = cand(title='Register then log in', relevant_paths=['/register', '/login'],
+                goal='Fill first name, last name, email, password and confirm password, click Register, then log in.',
+                rationale='The register form and the Log in link were observed.',
+                expected_behavior=['After signing in, the header shows the new email and a Log out link'])
+    assert sanitize_candidates([flow], paths) == []  # a bundled fixture has no sign-in flow to test
+    assert [c.title for c in sanitize_candidates([flow], paths, live=True)] == ['Register then log in']
+
+
+@pytest.mark.parametrize('text', [
+    'Log in with password: Test@1234',
+    'Use password Hunter2 to sign in',
+    "Log in with password 'secret'",
+    'Sign in as qa@example.com:Pass1',
+])
+def test_live_discovery_drops_a_candidate_carrying_a_credential_value(text):
+    flow = cand(relevant_paths=['/login'], goal=text + ' and see the account page.')
+    assert sanitize_candidates([flow], frozenset({'/login'}), live=True) == []
+
+
+def test_sanitize_counts_why_each_candidate_was_dropped():
+    drops: dict[str, int] = {}
+    raw = [
+        cand(),
+        cand(),  # same title
+        'not an object',
+        cand(title='No goal', goal='short'),
+        cand(title='Full URL path', relevant_paths=['https://shop.example/cart.html']),
+        cand(title='Unopened page', relevant_paths=['/never-opened.html']),
+        cand(title='No expected result', expected_behavior=[]),
+        cand(title='Delete everything', goal='Delete every product from the catalogue.'),
+    ]
+    out = sanitize_candidates(raw, KNOWN, drops=drops)
+    assert [c.title for c in out] == ['Add a product to the cart']
+    assert drops == {'duplicate': 1, 'invalid_fields': 3, 'path_invalid': 1, 'path_not_observed': 1, 'unsafe_text': 1}
+    over: dict[str, int] = {}
+    sanitize_candidates([cand(title=f'Scenario number {i}') for i in range(MAX_CANDIDATES + 2)], KNOWN, drops=over)
+    assert over == {'over_limit': 2}
+
+
+def test_an_unsuccessful_agent_reports_the_candidates_it_would_have_returned():
+    drops: dict[str, int] = {}
+    outcome = {'status': 'completed', 'success': False, 'output': {'candidates': [cand(), cand(title='Unopened page', relevant_paths=['/x'])]}}
+    resp, reason = to_response('run1', outcome, KNOWN, drops=drops)
+    assert (resp.status, reason) == ('PARTIAL', 'no_valid_candidates')
+    assert drops == {'agent_unsuccessful': 1, 'path_not_observed': 1}
+    resp.statistics = DiscoveryStatistics(agentSteps=1, modelRequests=1, durationMs=1, inputTokens=1, outputTokens=1,
+                                          agentCandidates=2, droppedByReason=drops)
+    assert json.loads(resp.line())['statistics']['droppedByReason'] == drops
 
 
 def test_sanitize_caps_count_and_dedupes():

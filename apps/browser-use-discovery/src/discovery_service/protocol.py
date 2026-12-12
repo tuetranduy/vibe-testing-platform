@@ -28,6 +28,10 @@ Reason = Literal[
     'ok', 'no_valid_candidates', 'timeout', 'max_steps', 'hard_deadline', 'cancelled', 'agent_error', 'no_result',
     'target_not_allowed', 'model_not_configured', 'docker_unavailable', 'invalid_request',
 ]
+# Why the broker dropped an agent's candidate (sanitize_candidates). Codes only, one per dropped candidate.
+DropReason = Literal[
+    'invalid_fields', 'duplicate', 'path_invalid', 'path_not_observed', 'unsafe_text', 'over_limit', 'agent_unsuccessful',
+]
 
 # Mirrors packages/contracts/src/discovery.ts.
 DEFAULT_JOB_SECONDS, MAX_JOB_SECONDS = 480, 600
@@ -125,6 +129,10 @@ class DiscoveryStatistics(BaseModel):
     # None in bundled mode, where the container has no network and nothing reaches a proxy to be counted.
     blockedDestinations: int | None = Field(default=None, ge=0, le=100_000)
     blockedByReason: dict[EgressReason, Annotated[int, Field(ge=0, le=100_000)]] | None = None
+    # Discovery jobs that ran to completion: how many candidates the agent returned, and why the broker dropped the
+    # ones it did. None when the agent returned no output to read (timeout, error, cancellation, recovery jobs).
+    agentCandidates: int | None = Field(default=None, ge=0, le=50)
+    droppedByReason: dict[DropReason, Annotated[int, Field(ge=0, le=50)]] | None = None
 
 
 class WireCandidate(BaseModel):
@@ -212,15 +220,26 @@ class CandidateBatch(BaseModel):
 _WS = re.compile(r'\s+')
 _PATH = re.compile(r'^/[A-Za-z0-9._~/-]{0,179}$')
 _UNSAFE = re.compile(
-    r'\b(delete|password|log ?in|sign ?in|credential|api key|token|exploit|'
+    r'\b(delete|credential|api key|token|exploit|'
     r'inject|xss|sql|ssrf|attack)\b',
     re.I,
 )
-_LIVE_ONLY = re.compile(r'\b(payment|credit card|sign ?up|register)\b', re.I)
+# A live site's sign-up and sign-in flows are ordinary scenarios to propose; a bundled fixture has none to test.
+_LIVE_ONLY = re.compile(r'\b(payment|credit card|sign ?up|register|password|log ?in|sign ?in)\b', re.I)
+# Wording about a password field is fine ("enter a password and confirm it"); a password value is not. After the word
+# (and an optional ":", "=", "is", "with"...), a quoted value or a token with a digit or symbol counts as a value, as
+# does an "email:secret" pair.
+_CREDENTIAL_VALUE = re.compile(
+    r'\b(?:pass(?:word|code|phrase)?|pwd)s?\b'
+    r'\s*(?:[:=]|\b(?:is|was|of|as|to|with)\b)?\s*'
+    r'(?:["\'“‘`«]\S|(?=[^\s,.;)]*[\d!@#$%^&*])[^\s(,.;)][^\s,.;)]{2,})'
+    r'|\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+:\S',
+    re.I,
+)
 
 
 def unsafe_result(text: str, live: bool) -> bool:
-    return bool(_UNSAFE.search(text) or (not live and _LIVE_ONLY.search(text)))
+    return bool(_UNSAFE.search(text) or (not live and _LIVE_ONLY.search(text)) or _CREDENTIAL_VALUE.search(text))
 
 
 def clean_text(value: Any, limit: int) -> str:
@@ -247,8 +266,8 @@ def clean_list(values: Any, count: int, limit: int = ITEM_MAX) -> list[str]:
     return out
 
 
-def clean_path(value: Any, known_paths: frozenset[str], *, live: bool = False) -> str | None:
-    """A relevant path must be a bare path (no scheme, host, query or fragment) of a page that exists in the fixture."""
+def bare_path(value: Any, *, live: bool = False) -> str | None:
+    """A bare path (no scheme, host, query or fragment), or None when the value is not one."""
     if not isinstance(value, str):
         return None
     path = value.strip()
@@ -259,40 +278,69 @@ def clean_path(value: Any, known_paths: frozenset[str], *, live: bool = False) -
         path = '/'
     if not _PATH.match(path) or path.startswith('//') or '..' in path:
         return None
+    return path
+
+
+def clean_path(value: Any, known_paths: frozenset[str], *, live: bool = False) -> str | None:
+    """A relevant path must be a bare path of a page that exists in the fixture (on a live site: that the browser opened)."""
+    path = bare_path(value, live=live)
     return path if path in known_paths else None
 
 
-def sanitize_candidates(raw: Any, known_paths: frozenset[str], limit: int = MAX_CANDIDATES, *, live: bool = False) -> list[WireCandidate]:
-    """Untrusted agent output -> bounded wire candidates. Invalid entries are dropped, never repaired by guessing."""
+def raw_candidates(raw: Any) -> list[Any]:
+    """The agent's candidate entries as returned (at most 50 are read), before any is checked."""
     if isinstance(raw, dict):
         raw = raw.get('candidates')
-    if not isinstance(raw, list):
-        return []
+    return raw[:50] if isinstance(raw, list) else []
+
+
+def sanitize_candidates(raw: Any, known_paths: frozenset[str], limit: int = MAX_CANDIDATES, *, live: bool = False,
+                        drops: dict[str, int] | None = None) -> list[WireCandidate]:
+    """Untrusted agent output -> bounded wire candidates. Invalid entries are dropped, never repaired by guessing.
+    ``drops`` collects one DropReason code per dropped entry, so a job that returns nothing says why."""
+    def drop(reason: str) -> None:
+        if drops is not None:
+            drops[reason] = drops.get(reason, 0) + 1
+
     out: list[WireCandidate] = []
     seen: set[str] = set()
-    for item in raw[:50]:
+    for item in raw_candidates(raw):
+        if len(out) >= limit:
+            drop('over_limit')
+            continue
         if not isinstance(item, dict):
+            drop('invalid_fields')
             continue
         title = clean_text(item.get('title'), TITLE_MAX)
         goal = clean_text(item.get('goal'), GOAL_MAX)
         rationale = clean_text(item.get('rationale'), RATIONALE_MAX)
-        if len(title) < TITLE_MIN or len(goal) < GOAL_MIN or not rationale or title.lower() in seen:
+        if len(title) < TITLE_MIN or len(goal) < GOAL_MIN or not rationale:
+            drop('invalid_fields')
+            continue
+        if title.lower() in seen:
+            drop('duplicate')
             continue
         paths: list[str] = []
+        unobserved = False
         raw_paths = item.get('relevant_paths', item.get('relevantPaths'))
         for p in raw_paths if isinstance(raw_paths, list) else []:
-            cp = clean_path(p, known_paths, live=live)
-            if cp and cp not in paths:
-                paths.append(cp)
+            bp = bare_path(p, live=live)
+            if bp is not None and bp not in known_paths:
+                unobserved = True
+            elif bp and bp not in paths:
+                paths.append(bp)
             if len(paths) >= PATHS_MAX:
                 break
         if not paths:  # ungrounded: no observed fixture page backs it
+            drop('path_not_observed' if unobserved else 'path_invalid')
             continue
         expected = clean_list(item.get('expected_behavior', item.get('expectedBehavior')), EXPECTED_MAX)
         negative = clean_list(item.get('negative_cases', item.get('negativeCases')), NEGATIVE_MAX)
         if not expected:
+            drop('invalid_fields')
             continue
         if unsafe_result(' '.join([title, goal, rationale, *expected, *negative]), live):
+            drop('unsafe_text')
             continue
         seen.add(title.lower())
         out.append(
@@ -305,8 +353,6 @@ def sanitize_candidates(raw: Any, known_paths: frozenset[str], limit: int = MAX_
                 negativeCases=negative,
             )
         )
-        if len(out) >= limit:
-            break
     return out
 
 

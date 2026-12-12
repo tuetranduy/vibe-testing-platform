@@ -404,6 +404,11 @@ export function mergeAgentResults(runId: string, settled: PromiseSettledResult<D
           for (const [reason, count] of Object.entries(s.blockedByReason ?? {})) all[reason] = (all[reason] ?? 0) + (count ?? 0);
           return all;
         }, {}) : null,
+        agentCandidates: stats.some((s) => s.agentCandidates != null) ? sum(stats.map((s) => s.agentCandidates)) : null,
+        droppedByReason: stats.some((s) => s.droppedByReason) ? stats.reduce<Record<string, number>>((all, s) => {
+          for (const [reason, count] of Object.entries(s.droppedByReason ?? {})) all[reason] = (all[reason] ?? 0) + (count ?? 0);
+          return all;
+        }, {}) : null,
       },
     }),
   };

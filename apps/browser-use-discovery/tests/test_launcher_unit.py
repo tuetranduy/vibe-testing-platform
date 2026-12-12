@@ -369,6 +369,27 @@ def test_a_recovery_container_that_exits_during_a_model_call_reports_its_timeout
     assert response.status == 'PARTIAL' and response.reason == 'timeout' and stats['reason'] == 'timeout', stats
 
 
+def test_discovery_statistics_say_why_the_agents_candidates_were_dropped(tmp_path):
+    idea = {'title': 'Open the cart', 'goal': 'A shopper opens the cart from the header.', 'rationale': 'Cart link seen.',
+            'relevant_paths': ['/cart.html'], 'expected_behavior': ['The cart page opens']}
+    outcome = {'status': 'completed', 'success': True, 'steps': 3, 'output': {'candidates': [
+        {**idea, 'relevant_paths': ['/never-opened.html']},
+        {**idea, 'title': 'Log in', 'goal': 'Log in with password: Test@1234 on the cart page.'},
+    ]}}
+    cfg = Config('http://127.0.0.1:4599/', 'scripted', docker=_fake_container(tmp_path, outcome))
+    request = DiscoveryRequest(schemaVersion='discovery.v1', runId='r1', targetUrl=cfg.fixture_url)
+    response, stats = asyncio.run(discover(request, cfg))
+    assert response.reason == 'no_valid_candidates', stats
+    assert response.statistics is not None
+    assert response.statistics.agentCandidates == 2
+    assert response.statistics.droppedByReason == {'path_not_observed': 1, 'unsafe_text': 1}
+    assert stats['droppedByReason'] == {'path_not_observed': 1, 'unsafe_text': 1}
+
+    timed_out = Config('http://127.0.0.1:4599/', 'scripted', docker=_fake_container(tmp_path, {'status': 'timeout', 'steps': 9}))
+    response, _ = asyncio.run(discover(request, timed_out))
+    assert response.statistics is not None and response.statistics.droppedByReason is None
+
+
 def _found(*controls):
     return {'status': 'completed', 'success': True, 'steps': 4, 'output': {
         'outcome': 'found', 'reached': 'The order summary', 'reason': None, 'note': None,
