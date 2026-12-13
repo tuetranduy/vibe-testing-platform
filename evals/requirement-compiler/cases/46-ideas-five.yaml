@@ -1,0 +1,22 @@
+id: ideas-five
+tags: [ideas, multi-select]
+# Five ideas ticked at once (2026-12-13), one of them vague: still exactly one criterion each, in order.
+ideas:
+  - title: Home page shows featured products
+    requirement: The home page shows a section of featured products, each with a name and a price.
+  - title: Sort by price
+    requirement: On the products page, sorting by price from low to high lists the cheapest product first.
+  - title: Contact form confirms
+    requirement: On the contact page, sending the form with a name, an email and a message shows a confirmation that the message was sent.
+  - title: About link works
+    requirement: Clicking About in the header opens the About page.
+  - title: Product pages look tidy
+    requirement: Product pages look clean and easy to read.
+expect:
+  criteriaCount: { min: 5, max: 5 }
+  onePerIdea: true
+  requiredOutcomeKinds:
+    - semantic
+  forbiddenPreconditions: [authenticated]
+  mustFlagAmbiguous: false
+  # The contact form needs a name, an email and a message the idea does not give: test_data preconditions are right.

@@ -1,0 +1,17 @@
+id: ideas-two-independent
+tags: [ideas, multi-select]
+# "Find test ideas" with two unrelated ideas ticked (2026-12-13): one criterion each, in order, both made by the model
+# (no whole-idea fallback, nothing added on its own).
+ideas:
+  - title: Search lists matching products
+    requirement: On the products page, searching for Pixel lists only products whose names contain Pixel.
+  - title: Newsletter rejects an invalid email
+    requirement: In the footer, subscribing to the newsletter with the address not-an-email shows an error that the email is invalid.
+expect:
+  criteriaCount: { min: 2, max: 2 }
+  onePerIdea: true
+  requiredOutcomeKinds:
+    - [collection_contains, text_matches, visible]
+  forbiddenPreconditions: [authenticated]
+  mustFlagAmbiguous: false
+  onlyProvidedInputRefs: true

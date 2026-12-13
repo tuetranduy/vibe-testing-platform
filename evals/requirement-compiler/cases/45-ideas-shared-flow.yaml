@@ -1,0 +1,20 @@
+id: ideas-shared-flow
+tags: [ideas, multi-select, cart]
+# Three ideas on the same shopping flow (2026-12-13): the model might merge them or split one into several checks;
+# each must stay exactly one criterion that quotes its own idea.
+ideas:
+  - title: Add a product to the cart
+    requirement: On a product page, clicking Add to cart adds that product to the cart, and the cart lists it.
+  - title: Cart count updates
+    requirement: After adding a product to the cart, the cart icon in the header shows a count of 1.
+  - title: Remove a product from the cart
+    requirement: On the cart page, removing the only product leaves the cart empty and shows the message "Your cart is empty".
+expect:
+  criteriaCount: { min: 3, max: 3 }
+  onePerIdea: true
+  requiredOutcomeKinds:
+    - [collection_contains, visible]
+    - [text_matches, numeric_compare]
+  forbiddenPreconditions: [authenticated]
+  mustFlagAmbiguous: false
+  onlyProvidedInputRefs: true

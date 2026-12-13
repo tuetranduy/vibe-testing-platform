@@ -6,7 +6,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { TestDataValueSchema } from "@platform/contracts";
+import { TestDataValueSchema, composeSelectedRequirement } from "@platform/contracts";
 import type { LlmClient } from "@platform/llm";
 import { PageInventorySchema, TEXT_NOT_STATED, compileRequirement } from "@platform/testing-engine";
 import { parse as parseYaml } from "yaml";
@@ -19,7 +19,13 @@ const Kind = z.enum(OUTCOME_KINDS);
 export const EvalCaseSchema = z.object({
   id: z.string().min(1),
   tags: z.array(z.string()).default([]),
-  input: z.string().min(10),
+  /** The requirement as typed. A case with `ideas` gives none: its requirement is the ideas, composed as the API does. */
+  input: z.string().min(10).optional(),
+  /**
+   * Several "Find test ideas" suggestions chosen together (2026-12-13): the requirement is
+   * composeSelectedRequirement(ideas) and the compile gets them as `ideas` (suggestion ids S-1, S-2, …), as a run does.
+   */
+  ideas: z.array(z.object({ title: z.string().min(1).max(80), requirement: z.string().min(10) })).min(2).max(8).optional(),
   testDataKeys: z.array(z.string()).default([]),
   /**
    * Test data values, for cases whose expected numbers come from test data (post-validation accepts a
@@ -74,9 +80,21 @@ export const EvalCaseSchema = z.object({
     minStructured: z.number().int().min(0).default(0),
     /** Some criterion records what a vague phrase was taken to mean (`assumption`). */
     mustRecordAssumption: z.boolean().default(false),
+    /**
+     * With `ideas`: criterion i checks idea i (`suggestion.id` S-<i>), and the model made each one itself: no idea was
+     * left to the whole-idea fallback and no criterion of the model's was dropped for naming no idea or a taken one.
+     */
+    onePerIdea: z.boolean().default(false),
   }),
-});
+}).refine((c) => (c.input === undefined) !== (c.ideas === undefined), { message: "give exactly one of input and ideas" });
 export type EvalCase = z.infer<typeof EvalCaseSchema>;
+
+/** The requirement the case compiles: its input, or its ideas composed as the API composes them. */
+export const caseText = (c: EvalCase): string => c.input ?? composeSelectedRequirement(c.ideas!);
+
+/** The case's ideas as the analysis gets them, or undefined for a typed requirement. */
+export const caseIdeas = (c: EvalCase) =>
+  c.ideas?.map((idea, i) => ({ suggestionId: `S-${i + 1}`, title: idea.title, text: idea.requirement.trim() }));
 
 const CASES_DIR = join(fileURLToPath(new URL(".", import.meta.url)), "cases");
 
@@ -105,9 +123,20 @@ export function scoreCase(
     preconditions: { kind: string; ref?: string | null }[];
     origin?: string;
     assumption?: string | null;
+    suggestion?: { id: string };
   }[],
+  notes: readonly string[] = [],
 ): string[] {
   const failures: string[] = [];
+  if (c.expect.onePerIdea && c.ideas) {
+    const ids = criteria.map((x) => x.suggestion?.id ?? "none");
+    const want = c.ideas.map((_idea, i) => `S-${i + 1}`);
+    if (ids.join(",") !== want.join(",")) failures.push(`criteria check ideas [${ids.join(", ")}], expected [${want.join(", ")}]`);
+    const fallbacks = notes.filter((n) => n.includes("could not be split into a check"));
+    if (fallbacks.length > 0) failures.push(`${fallbacks.length} ideas judged as a whole (no check of the model's was valid): ${fallbacks.join(" | ")}`);
+    const dropped = notes.filter((n) => n.includes("each chosen test is one check"));
+    if (dropped.length > 0) failures.push(`${dropped.length} criteria of the model's left out (no idea, or a second one for an idea)`);
+  }
   if (c.expect.statementPattern && !criteria.some((x) => new RegExp(c.expect.statementPattern!, "i").test(x.statement ?? ""))) failures.push("no statement describes the required result");
   for (const kind of c.expect.requiredPreconditions) {
     if (!criteria.some((x) => x.preconditions.some((p) => p.kind === kind))) failures.push(`missing required ${kind} precondition`);
@@ -177,15 +206,20 @@ export async function runRequirementCompilerSuite(llm: LlmClient, cases: EvalCas
     try {
       const draft = await compileRequirement(llm, {
         runId,
-        originalText: c.input,
+        originalText: caseText(c),
         testData: caseTestData(c),
         secretNames: c.secretNames,
         signal: AbortSignal.timeout(180_000),
         deadlineAt: null,
         redact: (v) => v,
         ...(c.pages.length > 0 ? { site: { pages: c.pages, screenshot: null } } : {}),
+        ...(c.ideas && { ideas: caseIdeas(c) }),
       });
-      failures = scoreCase(c, draft.criteria);
+      failures = scoreCase(c, draft.criteria, draft.intent?.notes ?? []);
+      if (c.ideas) {
+        const notes = draft.intent?.notes ?? [];
+        console.log(`      ${c.id}: ${draft.criteria.map((x, i) => `${x.suggestion?.id ?? "-"}=${x.expectedOutcome.kind}${x.ambiguity ? "?" : ""}`).join(" ")}${notes.length ? ` · notes: ${notes.join(" | ")}` : ""}`);
+      }
     } catch (err) {
       failures = [`compile failed: ${describeError(err)}`];
     }
