@@ -2586,6 +2586,19 @@ describe("runExploration (fake explorer)", () => {
     expect(plain.calls.find((c) => c.op === "extract")!.arg as string).not.toMatch(/in place of the list/);
   });
 
+  it("a checkpoint's reading carries its planned step, which says which item is meant (KI-104)", async () => {
+    // ShopVN adds items from their cards on /home: no product page. "Read on its product page" alone read as null.
+    const { ctx } = fakeCtx();
+    const session = new FakeSession({ extract: () => ({ selectedProductName: "Áo thun nam" }) });
+    const name = { key: "selectedProductName", checkpoint: "product_page", description: "The name of the product chosen to buy, read on its product page", valueType: "string" as const };
+    const read = step("capture_checkpoint", "Capture the home page product listing to read the name of the selected product ('Áo thun nam' card)", { checkpoint: "product_page" });
+    await runExploration(ctx, { plan: planOf(step("navigate", "Open"), read), requirement: requirementWith([name]), session, budget: ctx.budgetSignal(1) }, { store: memoryStore().store, recorder: fakeRecorder().recorder });
+    const extract = session.calls.find((c) => c.op === "extract")!.arg as string;
+    expect(extract).toContain("- selectedProductName: The name of the product chosen to buy, read on its product page (string)");
+    expect(extract).toMatch(/names a page the test is not on, read the value where the step says/);
+    expect(extract).toContain("The step: Capture the home page product listing to read the name of the selected product ('Áo thun nam' card)");
+  });
+
   it("a fill that finds a link (the way to the field) follows it once and fills the field there (KI-001)", async () => {
     // e.g. "Search the catalog" on a page without a search box: the explorer points at the "Products" link.
     const { ctx } = fakeCtx();

@@ -44,6 +44,16 @@ describe("factValuesEqual (model value vs DOM value, normalized)", () => {
     expect(factValuesEqual(3, "3")).toBe(true);
   });
 
+  it("strings: a number the page marks with '#' equals the model's reading without it (KI-104)", () => {
+    expect(factValuesEqual("6b1e3a32fbeef50889718593", "#6b1e3a32fbeef50889718593")).toBe(true);
+    expect(factValuesEqual("1042", "# 1042")).toBe(true);
+    // Only a leading "#" on the page's side, and never an empty reading.
+    expect(factValuesEqual("#1042", "1042")).toBe(false);
+    expect(factValuesEqual("1042", "#10420")).toBe(false);
+    expect(factValuesEqual("", "#")).toBe(false);
+    expect(factValuesEqual("1042", "Order #1042")).toBe(false);
+  });
+
   it("booleans: true/false and yes/no strings", () => {
     expect(factValuesEqual(true, true)).toBe(true);
     expect(factValuesEqual("yes", true)).toBe(true);

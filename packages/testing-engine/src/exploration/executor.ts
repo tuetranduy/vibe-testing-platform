@@ -403,6 +403,13 @@ const PASSWORD_FIELD = 'input[type="password"] >> visible=true';
  */
 const LIST_IN_PLACE_RULE =
   "For a list (string_list): when the page shows a message in place of the list (e.g. that it is empty), give that message as its only item; null only when neither the list nor such a message is shown.";
+/**
+ * The checkpoint's planned step goes with its reading (KI-104): the fact says where the value was expected ("read on
+ * its product page"), the step says what the test did ("read the name of the 'Áo thun nam' card"). A site that adds
+ * the item from its list card has no product page, and the fact's words alone read as "not shown" (null).
+ */
+const STEP_SAYS_WHERE_RULE =
+  "The test plan's step for this reading follows: it says which item or part of the page is meant. When a value's description names a page the test is not on, read the value where the step says.";
 const LOAD_SETTLE_TIMEOUT_MS = 10_000;
 /**
  * How long a navigation waits, after `load`, for the network to go quiet (2026-10-07): a page that renders its form
@@ -2558,6 +2565,8 @@ class ExplorationRun {
       "Read these values from the current page: the text the page shows, never element ids. Use null for a value that is not shown.",
       ...(requests.some((r) => r.valueType === "string_list") ? [LIST_IN_PLACE_RULE] : []),
       ...requests.map((r) => `- ${r.key}: ${r.description} (${r.valueType})`),
+      STEP_SAYS_WHERE_RULE,
+      `The step: ${step.description}`,
     ].join("\n");
     const schema = z.object(Object.fromEntries(requests.map((r) => [r.key, valueSchema(r.valueType)])));
     const base = { plannedStepId: step.id, kind: "extract" as const, instruction, urlBefore: this.url(), startedAt };

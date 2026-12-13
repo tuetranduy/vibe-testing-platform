@@ -415,6 +415,50 @@ describe("captureFact / captureCheckpoint (provenance)", () => {
     expect(partial).toMatchObject({ provenance: "MODEL_EXTRACTED", read: { element } });
   });
 
+  // The ShopVN order history (KI-104): one order card, three sections, inside a list that holds only it.
+  const ORDER_HISTORY = `<main><div class="summary">Showing 1–1 of 1 orders</div>
+    <div class="orders"><div class="order-card">
+      <div class="head"><span>Order #<b>6b1e3a32</b></span> 06:24 13/12/2026</div>
+      <div class="lines">👕 T-shirt × 2 398.000đ</div>
+      <div class="foot">👤 Alex Tester 📍 123 Test Street</div>
+    </div></div>
+    <div class="pager">Page 1 / 1</div></main>`;
+  const ORDER = "Order #6b1e3a32 06:24 13/12/2026 👕 T-shirt × 2 398.000đ 👤 Alex Tester 📍 123 Test Street";
+
+  it("a list of one item located at that item: the list holding only it is read and recorded (DOM_VERIFIED, KI-104)", async () => {
+    await page.setContent(ORDER_HISTORY);
+    const element = await recordElement(page, ".order-card");
+    // Read by itself, the card's own sections are 3 items against the model's 1.
+    expect(await readFact(page, element, "text_list")).toMatchObject({ value: [expect.stringContaining("Order #6b1e3a32"), expect.any(String), expect.any(String)] });
+    const fact = await captureFact(page, { ...base, key: "orderHistoryItems", modelValue: [ORDER], element, mode: "text_list" });
+    expect(fact).toMatchObject({ value: [ORDER], provenance: "DOM_VERIFIED", read: { mode: "text_list" } });
+    expect(fact.read!.element).not.toEqual(element);
+    expect(await readFact(page, fact.read!.element, "text_list")).toMatchObject({ value: [ORDER] });
+    expect(ObservedFactSchema.parse(fact)).toEqual(fact);
+  });
+
+  it("a lone item's list still needs the model's exact reading; a list of more items is never read for one", async () => {
+    await page.setContent(ORDER_HISTORY);
+    const card = await recordElement(page, ".order-card");
+    const partial = await captureFact(page, { ...base, key: "orderHistoryItems", modelValue: ["Order #6b1e3a32 06:24"], element: card, mode: "text_list" });
+    expect(partial).toMatchObject({ provenance: "MODEL_EXTRACTED", read: { element: card } });
+
+    // Two cards: the list is not climbed to; the located card's reading stays the one recorded.
+    await page.setContent(ORDER_HISTORY.replace('<div class="order-card">', '<div class="order-card" id="first"><div>Order #11</div></div><div class="order-card">'));
+    const second = await recordElement(page, ".order-card:not(#first)");
+    const fact = await captureFact(page, { ...base, key: "orderHistoryItems", modelValue: [ORDER], element: second, mode: "text_list" });
+    expect(fact).toMatchObject({ provenance: "MODEL_EXTRACTED", read: { element: second } });
+  });
+
+  it("an order number the page marks with '#' is verified when the model reads it without (KI-104)", async () => {
+    await page.setContent(`<main><h1>Order placed!</h1><p>Order code: <strong>#6b1e3a32fbeef50889718593</strong></p><p>Recipient: <strong>Alex Tester</strong></p></main>`);
+    const element = await recordElement(page, "main p:nth-of-type(1)");
+    const fact = await captureFact(page, { ...base, key: "orderCode", modelValue: "6b1e3a32fbeef50889718593", element, mode: "text" });
+    // The page's text is kept, "#" included: an order history entry "Order #6b1e…" contains it.
+    expect(fact).toMatchObject({ value: "#6b1e3a32fbeef50889718593", provenance: "DOM_VERIFIED", modelValue: "6b1e3a32fbeef50889718593", read: { mode: "text" } });
+    expect(await readFact(page, fact.read!.element, "text")).toMatchObject({ value: "#6b1e3a32fbeef50889718593" });
+  });
+
   it("a boolean fact without an explicit visible mode stays MODEL_EXTRACTED even when the element is visible (R24)", async () => {
     // e.g. "Add to cart is disabled": the model says true; visibility would measure something else.
     const element = await recordElement(page, "#add");

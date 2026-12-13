@@ -70,5 +70,9 @@ export function factValuesEqual(modelValue: FactValue, domValue: FactValue): boo
     return n !== null && numbersEqual(n, domValue);
   }
   if (typeof domValue === "boolean") return asBoolean(modelValue) === domValue;
-  return foldText(String(modelValue)) === foldText(domValue);
+  const model = foldText(String(modelValue));
+  const dom = foldText(domValue);
+  // An order or reference number the page marks with "#" ("#6b1e3a32…"), which the model reads without it (KI-104).
+  // The fact keeps the page's text, "#" included.
+  return model === dom || (dom.startsWith("#") && !model.startsWith("#") && model !== "" && dom.slice(1).trim() === model);
 }

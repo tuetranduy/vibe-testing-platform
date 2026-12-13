@@ -199,7 +199,42 @@ async function readList(page: Page, element: ElementRef, modelValue: FactValue):
       return { value: reading.value, read: { element: reading.element, mode: "text_list", itemSelector } };
     }
   }
+  if (modelValue.length === 1) return (await readLoneItemList(page, element, modelValue)) ?? fallback;
   return fallback;
+}
+
+/** How many levels up a list of one item may be found from the item the explorer located. */
+const MAX_LONE_ITEM_LEVELS = 3;
+
+/**
+ * A list of one item (KI-104): the explorer located the only order card, not the list holding it, and the card's own
+ * sections read as 3 items against the model's 1. Read the highest ancestor (at most MAX_LONE_ITEM_LEVELS up) reached
+ * through elements that are each their parent's only element child, as the list: its one item is the card's text.
+ * Exact matching still decides provenance; null when there is no such ancestor or its reading differs.
+ */
+async function readLoneItemList(page: Page, element: ElementRef, modelValue: string[]): Promise<DomReading | null> {
+  const { locator, count } = await resolveElement(page, element);
+  if (count !== 1) return null;
+  const owner = await locator.evaluateHandle((el, levels) => {
+    let node: Element = el;
+    let list: Element | null = null;
+    for (let i = 0; i < levels; i++) {
+      const parent = node.parentElement;
+      if (!parent || parent === document.body || parent.children.length !== 1) break;
+      list = parent;
+      node = parent;
+    }
+    return list;
+  }, MAX_LONE_ITEM_LEVELS);
+  try {
+    const handle = owner.asElement();
+    if (!handle) return null;
+    const ref = await recordElement(page, handle);
+    const reading = await readFact(page, ref, "text_list");
+    return reading && factValuesEqual(modelValue, reading.value) ? { value: reading.value, read: { element: reading.element, mode: "text_list" } } : null;
+  } finally {
+    await owner.dispose();
+  }
 }
 
 /** How many levels up from the located element a text the model read may come from. */

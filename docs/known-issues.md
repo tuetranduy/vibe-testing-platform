@@ -1787,3 +1787,34 @@ replanner and way-there prompts (KI-078).
     with the error's message (`error`, `issues`), so the admin run logs say why.
 - **Not handled:** the cause of this run's refusal stays unconfirmed. If discovery is refused again, the run's Logs
   now name the failing paths.
+
+## KI-104 — A product name read on a shop with no product page, and an order found in history, stayed inconclusive
+- **Severity:** Medium (two criteria of a passing flow were left INCONCLUSIVE and out of the generated test).
+- **Where:** `packages/testing-engine/src/exploration/executor.ts` (`extract`), `exploration/fact-reader.ts`
+  (`readList`, `readLoneItemList`), `shared/fact-values.ts` (`factValuesEqual`), `requirement/prompts.ts`.
+- **What:** `run_0mxlg3reh1f3481e167740cc2` (ShopVN, register → log in → buy → order history). AC-1, AC-2 and AC-4
+  passed, rerun-confirmed. Two did not:
+  - **AC-3** ("the chosen product is in the cart"): ShopVN adds items from their cards on `/home` and has no product
+    page. Analysis made the fact "the name of the product chosen to buy, read on its product page". The replan read it
+    on the home listing ("read the name of the selected product ('Áo thun nam' card)"), but the reading was asked only
+    the fact's words: with 9 cards and no product page in sight, it answered null (FACT_NOT_OBSERVED).
+  - **AC-5** ("the order is in the order history"): the model read one entry with the confirmation's order code
+    (provisional PASS), but neither fact was confirmed by the page, so AC-5 was not compiled (UNVERIFIED_EVIDENCE).
+    The explorer located the only order card, not the list holding it, and the card's own three sections read as 3
+    items against the model's 1. The order code on the confirmation page is `<strong>#6b1e…</strong>`; the model read
+    `6b1e…`, which did not equal the page's text either.
+- **Resolved (2026-12-13, working tree):**
+  - A checkpoint's reading carries its planned step and a rule: when a value's description names a page the test is
+    not on, read it where the step says. Analysis is told to describe a picked item's name by the item, not the page.
+  - A list reading that does not match, when the model lists one item, reads the highest ancestor (up to 3 levels)
+    reached through elements that are each their parent's only element child, and records it when its one item equals
+    the model's exactly.
+  - A text the page marks with a leading "#" equals the model's reading without it; the fact keeps the page's text,
+    "#" included, so an entry "Đơn hàng #6b1e…" contains it.
+  - Covered by fact-reader tests in Chromium and an executor test. Not yet validated by a live run.
+- **Not handled:**
+  - Clicking the "Áo thun nam" name on the listing added the item to the cart (the step was judged off track), and the
+    replan added it again: the order was for 2, and the generated test repeats both clicks.
+  - After the order the site was already on `/orders`; the planned "click 📦 Đơn hàng" found no way there and asked
+    the user for help. A navigation step is not skipped when its destination is already the current page.
+  - The AI diagnosis for AC-5 blamed a truncated order code; the `…` was only how the comparison was displayed.
