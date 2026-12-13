@@ -6,6 +6,7 @@ import {
   type ErrorCategory,
   type RunLifecycle,
   type RunVerdict,
+  type SelectedIdea,
   type StoredTestRunRequest,
   type TestDataValue,
   type TestRunSummary,
@@ -311,6 +312,17 @@ export class RunRepository {
       .update(testRuns)
       .set({
         requestJson: sql`jsonb_set(${testRuns.requestJson}, '{requirement}', to_jsonb(${requirement}::text))`,
+        updatedAt: new Date(),
+      })
+      .where(eq(testRuns.id, runId));
+  }
+
+  /** Names the suggested tests chosen together (2026-12-13) on the stored request; nothing else changes. */
+  async setSelectedIdeas(runId: string, ideas: SelectedIdea[]): Promise<void> {
+    await this.db
+      .update(testRuns)
+      .set({
+        requestJson: sql`jsonb_set(${testRuns.requestJson}, '{selectedIdeas}', ${JSON.stringify(ideas)}::jsonb)`,
         updatedAt: new Date(),
       })
       .where(eq(testRuns.id, runId));

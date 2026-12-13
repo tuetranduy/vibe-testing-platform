@@ -93,7 +93,8 @@ function assemble(output: CompilerOutput, input: ReviseCriterionInput, old: Acce
     facts: output.facts,
   };
   mini = withTestDataPreconditions(replaceUnstatedTexts(replaceUnstatedThresholds(mini, statedNumbers(stated, input.testData)), { originalText: stated, testData: input.testData }));
-  const revised: AcceptanceCriterion = { ...mini.criteria[0]!, sourceText: old.sourceText };
+  // The suggested test it checks (2026-12-13) is the analysis' record: a rewrite keeps it.
+  const revised: AcceptanceCriterion = { ...mini.criteria[0]!, sourceText: old.sourceText, ...(old.suggestion && { suggestion: old.suggestion }) };
 
   const issues: string[] = [];
   const key = revised.expectedOutcome.kind === "text_matches" ? revised.expectedOutcome.match.testDataKey : undefined;

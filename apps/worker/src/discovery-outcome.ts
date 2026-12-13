@@ -1,4 +1,4 @@
-import type { RunLifecycle, RunVerdict, SuggestionSet } from "@platform/contracts";
+import { selectedSuggestionIds, type RunLifecycle, type RunVerdict, type SuggestionSet } from "@platform/contracts";
 import type { TestRun } from "@platform/db";
 import type { WorkerLogger } from "./deps";
 import { NO_VERDICT, type WorkerMetrics } from "./metrics";
@@ -19,9 +19,10 @@ export async function recordSelectedDiscoveryOutcome(
   if (!deps.metrics || !run.request.options.autonomousDiscovery) return;
   try {
     const set = await suggestions(run.id);
-    const chosen = set?.selected && set.suggestions.find((suggestion) => suggestion.id === set.selected!.suggestionId);
-    if (!chosen?.discovery) return;
-    deps.metrics.discoverySelectedRuns.inc({ lifecycle, verdict: verdict ?? NO_VERDICT, edited: String(set!.selected!.edited) });
+    // Several ideas chosen together (2026-12-13) count once: the run executed a Browser Use suggestion if any was one.
+    const ids = selectedSuggestionIds(set?.selected);
+    if (!set?.suggestions.some((suggestion) => ids.includes(suggestion.id) && suggestion.discovery)) return;
+    deps.metrics.discoverySelectedRuns.inc({ lifecycle, verdict: verdict ?? NO_VERDICT, edited: String(set.selected!.edited) });
   } catch (err) {
     // Monitoring only: the run's own outcome is already recorded.
     deps.logger.warn({ err, runId: run.id }, "could not record the selected discovery suggestion's outcome");

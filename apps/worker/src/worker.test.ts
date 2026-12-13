@@ -35,7 +35,7 @@ describe("BullMQ wiring", () => {
         interval: 100,
       });
       const chosen = (await new SuggestionRepository(h.tdb.db).get(run.id))!.suggestions[0]!;
-      await new SuggestionRepository(h.tdb.db).select(run.id, { suggestionId: chosen.id, requirement: chosen.requirement, edited: false });
+      await new SuggestionRepository(h.tdb.db).select(run.id, { suggestionIds: [chosen.id], requirement: chosen.requirement, edited: false });
 
       // The survey's job is kept once completed (removeOnComplete): adding its id again adds nothing.
       await vi.waitFor(async () => expect(await queue.isAnalyzePending(run.id)).toBe(false), { timeout: 10_000, interval: 100 });

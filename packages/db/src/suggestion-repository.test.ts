@@ -78,7 +78,7 @@ describe("SuggestionRepository", () => {
   it("select writes the choice, the run's requirement and AWAITING_SELECTION → ANALYZING_REQUIREMENT with a fresh heartbeat, together", async () => {
     const run = await awaitingSelection();
     const text = "A user can sign in with valid credentials and sees their email on the account page.";
-    const { run: moved, set } = await suggestions.select(run.id, { suggestionId: "S-2", requirement: text, edited: true });
+    const { run: moved, set } = await suggestions.select(run.id, { suggestionIds: ["S-2"], requirement: text, edited: true });
 
     expect(moved.lifecycle).toBe("ANALYZING_REQUIREMENT");
     expect(moved.heartbeatAt).toBeInstanceOf(Date);
@@ -89,11 +89,37 @@ describe("SuggestionRepository", () => {
     expect((await runs.getById(run.id)).request).toEqual({ ...storedRequest({ requirement: "" }), requirement: text });
   });
 
+  it("several chosen together: the selection lists them, and the request names them with their titles (2026-12-13)", async () => {
+    const run = await awaitingSelection();
+    const [s1, s2] = draft().suggestions;
+    const text = `Test 1 of 2: ${s2!.title}\n${s2!.requirement}\n\nTest 2 of 2: ${s1!.title}\n${s1!.requirement}`;
+    const { run: moved, set } = await suggestions.select(run.id, { suggestionIds: [s2!.id, s1!.id], requirement: text, edited: false });
+
+    expect(moved.lifecycle).toBe("ANALYZING_REQUIREMENT");
+    expect(set.selected).toEqual({ suggestionId: s2!.id, suggestionIds: [s2!.id, s1!.id], edited: false });
+    expect((await runs.getById(run.id)).request).toEqual({
+      ...storedRequest({ requirement: "" }),
+      requirement: text,
+      selectedIdeas: [{ suggestionId: s2!.id, title: s2!.title }, { suggestionId: s1!.id, title: s1!.title }],
+    });
+  });
+
+  it("one unknown id among several writes nothing", async () => {
+    const run = await awaitingSelection();
+    await expect(
+      suggestions.select(run.id, { suggestionIds: ["S-1", "S-7"], requirement: "Some text of ten or more.", edited: false }),
+    ).rejects.toBeInstanceOf(UnknownSuggestionError);
+    const after = await runs.getById(run.id);
+    expect(after.lifecycle).toBe("AWAITING_SELECTION");
+    expect(after.request.selectedIdeas).toBeUndefined();
+    expect((await suggestions.get(run.id))!.selected).toBeNull();
+  });
+
   it("does neither when the run left AWAITING_SELECTION (e.g. cancelled): StaleTransitionError", async () => {
     const run = await awaitingSelection();
     await runs.transition(run.id, "AWAITING_SELECTION", "CANCELLED", { cancelReason: "USER_REQUESTED" });
     const err = await suggestions
-      .select(run.id, { suggestionId: "S-1", requirement: draft().suggestions[0]!.requirement, edited: false })
+      .select(run.id, { suggestionIds: ["S-1"], requirement: draft().suggestions[0]!.requirement, edited: false })
       .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(StaleTransitionError);
     expect((err as StaleTransitionError).actual).toBe("CANCELLED");
@@ -104,7 +130,7 @@ describe("SuggestionRepository", () => {
   it("rejects an id that is not one of the run's suggestions, writing nothing", async () => {
     const run = await awaitingSelection();
     await expect(
-      suggestions.select(run.id, { suggestionId: "S-7", requirement: "Some text of ten or more.", edited: true }),
+      suggestions.select(run.id, { suggestionIds: ["S-7"], requirement: "Some text of ten or more.", edited: true }),
     ).rejects.toBeInstanceOf(UnknownSuggestionError);
     const after = await runs.getById(run.id);
     expect(after.lifecycle).toBe("AWAITING_SELECTION");
@@ -115,8 +141,8 @@ describe("SuggestionRepository", () => {
     const run = await awaitingSelection();
     const [s1, s2] = draft().suggestions;
     const results = await Promise.allSettled([
-      suggestions.select(run.id, { suggestionId: s1!.id, requirement: s1!.requirement, edited: false }),
-      suggestions.select(run.id, { suggestionId: s2!.id, requirement: s2!.requirement, edited: false }),
+      suggestions.select(run.id, { suggestionIds: [s1!.id], requirement: s1!.requirement, edited: false }),
+      suggestions.select(run.id, { suggestionIds: [s2!.id], requirement: s2!.requirement, edited: false }),
     ]);
     const won = results.filter((r) => r.status === "fulfilled");
     const lost = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");

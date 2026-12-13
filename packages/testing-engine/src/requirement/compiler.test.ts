@@ -1,5 +1,6 @@
 import {
   ContractError,
+  composeSelectedRequirement,
   NormalizedRequirementSchema,
   type NormalizedRequirement,
   type RunLifecycle,
@@ -376,6 +377,26 @@ describe("analyze stage (real compiler behind runAnalysis)", () => {
   });
 });
 
+
+describe("analyze stage with several chosen tests (2026-12-13)", () => {
+  it("reads the tests from the stored request and returns one criterion per test, each naming its suggestion", async () => {
+    const tests = [
+      { suggestionId: "S-1", title: "Add to cart", requirement: "A user can add a product to the cart." },
+      { suggestionId: "S-3", title: "Cart count", requirement: "The cart count should increase." },
+    ];
+    const [add, count] = cartOutput().criteria;
+    const { llm, transport } = setup({ json: { ...cartOutput(), criteria: [{ ...add, idea: 1 }, { ...count, idea: 2 }] } });
+    const request = {
+      ...storedRequest(composeSelectedRequirement(tests)),
+      selectedIdeas: tests.map(({ suggestionId, title }) => ({ suggestionId, title })),
+    };
+
+    const draft = await createAnalyzeStage()({ ...stageContext(request), llm });
+
+    expect(draft.criteria.map((c) => c.suggestion?.id)).toEqual(["S-1", "S-3"]);
+    expect(sentText(transport)).toContain("The requirement is 2 separate tests the user chose");
+  });
+});
 
 describe("summarized test titles", () => {
   it("obtains a title in the criteria call and preserves the full requirement", async () => {

@@ -34,8 +34,8 @@ const timedOut: DiscoverySummary = {
   status: "TIMED_OUT", reason: "worker_deadline", attempted: true, candidateCount: 0, acceptedCount: 0, pageCount: 0, fallbackUsed: true,
 };
 
-/** A cancelled (terminal) opted-in run with discovery events in the given order and a selected discovery idea. */
-async function seed(tenantId: string, outcomes: DiscoverySummary[]) {
+/** A cancelled (terminal) opted-in run with discovery events in the given order and selected ideas (S-2 by default). */
+async function seed(tenantId: string, outcomes: DiscoverySummary[], suggestionIds: string[] = ["S-2"]) {
   const runs = new RunRepository(t.tdb.db);
   let run = await runs.create({ tenantId, targetUrl: fixtureUrl, request });
   run = await runs.transition(run.id, "QUEUED", "SURVEYING");
@@ -49,7 +49,7 @@ async function seed(tenantId: string, outcomes: DiscoverySummary[]) {
   const suggestions = new SuggestionRepository(t.tdb.db);
   await suggestions.save(run.id, { pages: [{ url: fixtureUrl, title: "Fixture", status: "READ" }], suggestions: [suggestion("S-1", false), suggestion("S-2", true)] });
   run = await runs.transition(run.id, "SURVEYING", "AWAITING_SELECTION");
-  await suggestions.select(run.id, { suggestionId: "S-2", requirement: suggestion("S-2", true).requirement, edited: false });
+  await suggestions.select(run.id, { suggestionIds, requirement: suggestion("S-2", true).requirement, edited: false });
   run = await runs.getById(run.id);
   await runs.transition(run.id, run.lifecycle, "CANCELLED", { cancelReason: "USER_REQUESTED" });
   return run.id;
@@ -63,6 +63,13 @@ describe("the report's Browser Use section", () => {
     expect(report.discovery).toMatchObject({ status: "TIMED_OUT", reason: "worker_deadline", fallbackUsed: true });
     const later = TestReportSchema.parse((await getReport(await seed(TEST_TENANT_ID, [timedOut, completed]))).json());
     expect(later.discovery).toMatchObject({ status: "COMPLETED", fallbackUsed: false, selectedSuggestion: { id: "S-2", edited: false } });
+  });
+
+  it("lists every idea chosen together, in order; Browser Use's section names the first it proposed (2026-12-13)", async () => {
+    const report = TestReportSchema.parse((await getReport(await seed(TEST_TENANT_ID, [completed], ["S-1", "S-2"]))).json());
+    expect(report.selectedSuggestions?.map((s) => s.id)).toEqual(["S-1", "S-2"]);
+    expect(report.selectedSuggestions?.[0]).toEqual({ id: "S-1", title: expect.any(String), edited: false });
+    expect(report.discovery?.selectedSuggestion).toMatchObject({ id: "S-2" });
   });
 
   it("is invisible to another tenant: the whole report is 404", async () => {

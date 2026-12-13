@@ -56,6 +56,16 @@ describe("PrintableReport (V1.1)", () => {
     expect(screen.getByRole("heading", { name: /^AC-2 — .*\(added by the platform\)$/ })).toBeInTheDocument();
   });
 
+  it("prints the ideas chosen for the run (2026-12-13)", async () => {
+    const report = { ...reportFixture(), selectedSuggestions: [{ id: "S-1", title: "Search the shop", edited: false }, { id: "S-4", title: "Open the cart", edited: false }] };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => (String(input).endsWith("/report") ? json(200, report) : json(200, summaryFixture({ lifecycle: "COMPLETED", verdict: "PASSED" })))));
+    vi.stubGlobal("print", vi.fn());
+    render(<PrintableReport runId="run_1" />);
+    expect(await screen.findByRole("heading", { name: "Selected ideas (2)" })).toBeInTheDocument();
+    expect(screen.getByText("Search the shop")).toBeInTheDocument();
+    expect(screen.getByText("Open the cart")).toBeInTheDocument();
+  });
+
   it("prints the discovery outcome and keeps the edited provenance of the selected idea", async () => {
     const report = {
       ...reportFixture(),

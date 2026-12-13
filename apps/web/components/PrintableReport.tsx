@@ -117,10 +117,17 @@ export function PrintableReport({ runId, autoPrint = true }: { runId: string; au
         )}
       </header>
 
+      {(report.selectedSuggestions ?? []).length > 0 && <section>
+        <h2>{report.selectedSuggestions!.length === 1 ? "Selected idea" : `Selected ideas (${report.selectedSuggestions!.length})`}</h2>
+        <ul>
+          {report.selectedSuggestions!.map((idea) => <li key={idea.id}>{idea.title}{idea.edited && " (edited)"}</li>)}
+        </ul>
+      </section>}
+
       {report.discovery && <section>
         <h2>Browser Use discovery</h2>
         <p>{discoveryOutcomeText(report.discovery, report.discovery.context)}</p>
-        {report.discovery.selectedSuggestion && <p>
+        {report.discovery.selectedSuggestion && !report.selectedSuggestions?.length && <p>
           Selected idea · {report.discovery.selectedSuggestion.title}{report.discovery.selectedSuggestion.edited && " (edited)"}
         </p>}
       </section>}

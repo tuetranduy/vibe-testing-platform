@@ -10,6 +10,7 @@ import {
   type FactRef,
 } from "./common";
 import { DiscoveryFixturePathSchema } from "./discovery";
+import { SuggestionIdSchema } from "./suggestions";
 
 /**
  * What a text check compares with: a literal `value`, or the run's value for a test data key (`testDataKey`, KI-001:
@@ -102,6 +103,11 @@ export const AcceptanceCriterionSchema = z.object({
     engine: z.literal("browser_use"),
     relevantPaths: z.array(DiscoveryFixturePathSchema).min(1).max(8),
   }).optional(),
+  /**
+   * "Find test ideas" with several ideas chosen together (2026-12-13): the suggested test this criterion checks.
+   * Absent on every other criterion (one chosen idea, a written requirement, criteria stored before).
+   */
+  suggestion: z.object({ id: SuggestionIdSchema, title: z.string().min(1).max(80) }).optional(),
 });
 export type AcceptanceCriterion = z.infer<typeof AcceptanceCriterionSchema>;
 

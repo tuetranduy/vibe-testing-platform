@@ -194,6 +194,11 @@ export function CriterionCard({
           </div>
         )}
 
+        {c.suggestion && (
+          <p className="criterion-source">
+            From the idea <strong>{c.suggestion.title}</strong>
+          </p>
+        )}
         <p className="criterion-source">
           From your requirement: <q>{c.sourceText}</q>
         </p>

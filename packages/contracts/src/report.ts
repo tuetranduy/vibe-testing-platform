@@ -41,6 +41,15 @@ export const TestReportSchema = z.object({
     .object({ status: z.enum(["PASSED", "FAILED", "ERRORED"]), durationMs: z.number().int() })
     .nullable(),
   diagnostics: z.array(z.object({ criterionId: CriterionIdSchema.nullable(), summary: z.string().max(2000) })),
+  /**
+   * "Find test ideas" (2026-12-13): the suggested tests the user chose for this run, in order, with or without
+   * Browser Use. Absent: the run was given a requirement (or its report predates this field).
+   */
+  selectedSuggestions: z.array(z.object({
+    id: SuggestionIdSchema,
+    title: z.string().max(80),
+    edited: z.boolean(),
+  })).max(8).optional(),
   discovery: DiscoverySummarySchema.extend({
     selectedSuggestion: z.object({
       id: SuggestionIdSchema,

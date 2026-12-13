@@ -3,6 +3,7 @@ import { DiscoverySecondsSchema, DiscoveryStepsSchema, MAX_DISCOVERY_AGENTS } fr
 import { DataKeySchema, HostnameSchema, HttpUrlSchema, IsoDateTime, SecretNameSchema } from "./common";
 import { LlmOverrideSchema, LlmProviderSchema, ReasoningLevelSchema, type LlmChoice } from "./llm";
 import { RunOwnerSchema } from "./users";
+import type { SelectedIdea } from "./suggestions";
 
 export const RunLifecycleSchema = z.enum([
   "QUEUED",
@@ -256,6 +257,11 @@ export type StoredTestRunRequest = Omit<CreateTestRunRequest, "secrets" | "llm" 
    * keys and secret names they are stored under. Absent: none (or a run created before it).
    */
   inlineInputs?: { kind: "testData" | "secret"; name: string }[];
+  /**
+   * Several suggested tests chosen together (2026-12-13), in the order their texts appear in `requirement`
+   * (composeSelectedRequirement): the analysis turns each into one criterion. Absent: none, or only one, was chosen.
+   */
+  selectedIdeas?: SelectedIdea[];
   /**
    * The model the run uses, resolved when it was created (request override → Settings → environment).
    * Absent on runs created before model choice existed: they use the environment's (resolveEnvLlmChoice).

@@ -21,8 +21,10 @@ export const CompilerOutputSchema = z.object({
     .default(null),
   // `critical` is the user's call in review (V1.1), never the model's: it is not in the output schema.
   // Phase B: `discovery` is the platform's to set; the model names a discovery route by its number instead.
-  criteria: z.array(AcceptanceCriterionSchema.omit({ id: true, critical: true, discovery: true }).extend({
+  // Likewise `suggestion` (2026-12-13): with several chosen tests the model names the test by its number (`idea`).
+  criteria: z.array(AcceptanceCriterionSchema.omit({ id: true, critical: true, discovery: true, suggestion: true }).extend({
     discoveryRoute: z.number().int().nullable().optional(),
+    idea: z.number().int().nullable().optional(),
   })).min(1).max(20),
   facts: z.array(FactRequestSchema).max(60),
   siteChecks: z

@@ -4,7 +4,8 @@ import { DiscoveryFixturePathSchema } from "./discovery";
 
 /**
  * Suggested tests (spec 2026-09-28-suggest-tests): with a blank requirement the run surveys the
- * website and proposes 3–8 tests; the user picks one, which becomes the run's requirement.
+ * website and proposes 3–8 tests; the user picks one, which becomes the run's requirement. Since 2026-12-13 the
+ * user may pick several: they are tested together in one run, each as its own acceptance criterion.
  */
 
 export const SuggestionIdSchema = z.string().regex(/^S-[1-8]$/);
@@ -39,7 +40,26 @@ export const SurveyedPageSchema = z.object({
 });
 export type SurveyedPage = z.infer<typeof SurveyedPageSchema>;
 
-const SelectedSchema = z.object({ suggestionId: SuggestionIdSchema, edited: z.boolean() });
+/** At most this many suggested tests are chosen together: one run, one criterion each. */
+export const MAX_SELECTED_SUGGESTIONS = 8;
+
+const SelectedSchema = z.object({
+  /** The (first) chosen suggestion: every selection has one, so readers that predate multi-select still work. */
+  suggestionId: SuggestionIdSchema,
+  /**
+   * Several suggestions chosen together (2026-12-13), in order, starting with `suggestionId`. Absent: only
+   * `suggestionId` was chosen (every selection stored before multi-select).
+   */
+  suggestionIds: z.array(SuggestionIdSchema).min(2).max(MAX_SELECTED_SUGGESTIONS).optional(),
+  edited: z.boolean(),
+});
+export type SuggestionSelection = z.infer<typeof SelectedSchema>;
+
+/** The ids a selection chose, in order: `suggestionIds` when several were chosen, else `suggestionId` alone. */
+export function selectedSuggestionIds(selected: Pick<SuggestionSelection, "suggestionId" | "suggestionIds"> | null | undefined): string[] {
+  if (!selected) return [];
+  return selected.suggestionIds ?? [selected.suggestionId];
+}
 
 const setFields = {
   suggestions: z.array(SuggestionSchema).min(1).max(8),
@@ -47,8 +67,8 @@ const setFields = {
   pages: z.array(SurveyedPageSchema).max(6),
 };
 
-/** Unique ids; a selection names one of the set's suggestions. */
-function setIssues(set: { suggestions: { id: string }[]; selected?: { suggestionId: string } | null }) {
+/** Unique ids; a selection names the set's suggestions, each once, `suggestionId` first. */
+function setIssues(set: { suggestions: { id: string }[]; selected?: Pick<SuggestionSelection, "suggestionId" | "suggestionIds"> | null }) {
   const issues: { path: (string | number)[]; message: string }[] = [];
   const ids = new Set<string>();
   set.suggestions.forEach((s, i) => {
@@ -57,6 +77,18 @@ function setIssues(set: { suggestions: { id: string }[]; selected?: { suggestion
   });
   if (set.selected && !ids.has(set.selected.suggestionId)) {
     issues.push({ path: ["selected", "suggestionId"], message: `${set.selected.suggestionId} is not one of the suggestions` });
+  }
+  const several = set.selected?.suggestionIds;
+  if (several) {
+    if (several[0] !== set.selected!.suggestionId) {
+      issues.push({ path: ["selected", "suggestionIds", 0], message: "The first chosen suggestion is suggestionId" });
+    }
+    const chosen = new Set<string>();
+    several.forEach((id, i) => {
+      if (!ids.has(id)) issues.push({ path: ["selected", "suggestionIds", i], message: `${id} is not one of the suggestions` });
+      if (chosen.has(id)) issues.push({ path: ["selected", "suggestionIds", i], message: `${id} is chosen twice` });
+      chosen.add(id);
+    });
   }
   return issues;
 }
@@ -87,15 +119,86 @@ export const SuggestionSetResponseSchema = SuggestionSetObject.extend({
 });
 export type SuggestionSetResponse = z.infer<typeof SuggestionSetResponseSchema>;
 
-/** `POST /v1/test-runs/:runId/suggestions/select`: `requirement` only when the user edited the text. */
-export const SelectSuggestionRequestSchema = z.object({
-  suggestionId: SuggestionIdSchema,
-  requirement: z
-    .string()
-    .trim()
-    .min(10, "Describe the test in at least 10 characters")
-    .max(20_000, "Keep the test under 20,000 characters")
-    .optional(),
-});
+/**
+ * `POST /v1/test-runs/:runId/suggestions/select`: one suggestion (`suggestionId`, as before) or several
+ * (`suggestionIds`, 2026-12-13), never both. `requirement` only when the user edited the text of a single
+ * chosen suggestion: several chosen together are tested as the platform wrote them. The parsed form always
+ * lists the chosen ids in `suggestionIds`.
+ */
+export const SelectSuggestionRequestSchema = z
+  .object({
+    suggestionId: SuggestionIdSchema.optional(),
+    suggestionIds: z
+      .array(SuggestionIdSchema)
+      .min(1, "Choose at least one suggested test")
+      .max(MAX_SELECTED_SUGGESTIONS, `Choose at most ${MAX_SELECTED_SUGGESTIONS} suggested tests`)
+      .optional(),
+    requirement: z
+      .string()
+      .trim()
+      .min(10, "Describe the test in at least 10 characters")
+      .max(20_000, "Keep the test under 20,000 characters")
+      .optional(),
+  })
+  .superRefine((r, ctx) => {
+    if ((r.suggestionId === undefined) === (r.suggestionIds === undefined)) {
+      ctx.addIssue({ code: "custom", path: ["suggestionIds"], message: "Choose a suggested test: send suggestionId or suggestionIds" });
+      return;
+    }
+    const ids = r.suggestionIds ?? [];
+    ids.forEach((id, i) => {
+      if (ids.indexOf(id) !== i) ctx.addIssue({ code: "custom", path: ["suggestionIds", i], message: `${id} is chosen twice` });
+    });
+    if (r.requirement !== undefined && ids.length > 1) {
+      ctx.addIssue({ code: "custom", path: ["requirement"], message: "Edit the wording of one chosen test at a time" });
+    }
+  })
+  .transform(({ suggestionId, suggestionIds, requirement }) => ({
+    suggestionIds: suggestionIds ?? [suggestionId!],
+    ...(requirement !== undefined && { requirement }),
+  }));
 export type SelectSuggestionRequest = z.input<typeof SelectSuggestionRequestSchema>;
 export type SelectSuggestion = z.output<typeof SelectSuggestionRequestSchema>;
+
+/** A suggested test chosen with others (2026-12-13): stored on the run's request so the analysis can split them. */
+export interface SelectedIdea {
+  suggestionId: SuggestionId;
+  title: string;
+}
+
+const ideaHeader = (n: number, count: number) => `Test ${n} of ${count}: `;
+
+/**
+ * Several chosen suggestions → the run's requirement: each test under a numbered heading with its title, in order.
+ * `splitSelectedRequirement` reads it back (after the API and worker have masked credentials in it).
+ */
+export function composeSelectedRequirement(ideas: readonly { title: string; requirement: string }[]): string {
+  return ideas
+    .map((idea, i) => `${ideaHeader(i + 1, ideas.length)}${idea.title.replace(/\s+/g, " ").trim()}\n${idea.requirement.trim()}`)
+    .join("\n\n");
+}
+
+/**
+ * The text of each of `count` tests in a requirement written by `composeSelectedRequirement`, in order: each a
+ * verbatim substring of `text` (the analysis quotes it). Null when the text does not have exactly that shape.
+ */
+export function splitSelectedRequirement(text: string, count: number): string[] | null {
+  if (count < 2) return null;
+  const starts: number[] = [];
+  let from = 0;
+  for (let n = 1; n <= count; n++) {
+    const header = ideaHeader(n, count);
+    const at = n === 1 ? (text.startsWith(header) ? 0 : -1) : text.indexOf(`\n${header}`, from);
+    if (at < 0) return null;
+    starts.push(n === 1 ? 0 : at + 1);
+    from = at + 1;
+  }
+  if (text.indexOf(`\n${ideaHeader(count + 1, count)}`, from) >= 0) return null;
+  const texts = starts.map((start, i) => {
+    const end = i + 1 < starts.length ? starts[i + 1]! : text.length;
+    const block = text.slice(start, end);
+    const body = block.slice(block.indexOf("\n") + 1);
+    return block.includes("\n") ? body.trim() : "";
+  });
+  return texts.every((t) => t.length > 0) ? texts : null;
+}

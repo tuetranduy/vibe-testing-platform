@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm";
-import { CriterionResultSchema, suiteVerdict, isTerminalLifecycle, type TestReport } from "@platform/contracts";
+import { CriterionResultSchema, selectedSuggestionIds, suiteVerdict, isTerminalLifecycle, type TestReport } from "@platform/contracts";
 import {
   DiagnosticFindingRepository,
   EventRepository,
@@ -114,7 +114,13 @@ export class ReportService {
     if (!isTerminalLifecycle(run.lifecycle)) {
       throw new HttpError(409, "REPORT_NOT_READY", `The report is available once the run ends (it is ${run.lifecycle})`);
     }
-    const report = await this.builder.buildReport(runId);
+    const built = await this.builder.buildReport(runId);
+    // "Find test ideas" (2026-12-13): every chosen suggestion, in order, whatever surveyed the site.
+    const set = await new SuggestionRepository(this.deps.db).get(runId);
+    const chosen = selectedSuggestionIds(set?.selected).flatMap((id) => set?.suggestions.filter((s) => s.id === id) ?? []);
+    const report: TestReport = chosen.length === 0
+      ? built
+      : { ...built, selectedSuggestions: chosen.map((s) => ({ id: s.id, title: s.title, edited: set!.selected!.edited })) };
     if (!run.request.options.autonomousDiscovery) return report;
     const events = new EventRepository(this.deps.db);
     // The latest terminal outcome by sequence: a retried survey's later failure must not hide behind an earlier success.
@@ -124,8 +130,8 @@ export class ReportService {
     ]);
     const summary = completed && failed ? (completed.sequence > failed.sequence ? completed : failed) : completed ?? failed;
     if (!summary) return report;
-    const set = await new SuggestionRepository(this.deps.db).get(runId);
-    const selected = set?.suggestions.find((suggestion) => suggestion.id === set.selected?.suggestionId && suggestion.discovery);
+    // The first chosen suggestion Browser Use proposed (several chosen ones are all listed in `selectedSuggestions`).
+    const selected = chosen.find((suggestion) => suggestion.discovery);
     const selectedSuggestion = selected?.discovery && set?.selected
       ? { id: selected.id, title: selected.title, relevantPaths: selected.discovery.relevantPaths, edited: set.selected.edited }
       : null;

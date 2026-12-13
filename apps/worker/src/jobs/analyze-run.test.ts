@@ -202,7 +202,7 @@ describe("analyze-run: the survey and the selection", () => {
   it("after a selection: analyses the chosen text from ANALYZING_REQUIREMENT, without the QUEUED transition", async () => {
     const run = await seedRun(h, { lifecycle: "AWAITING_SELECTION", requirement: "" });
     const chosen = SEEDED_SUGGESTIONS.suggestions[0]!;
-    await new SuggestionRepository(h.tdb.db).select(run.id, { suggestionId: chosen.id, requirement: chosen.requirement, edited: false });
+    await new SuggestionRepository(h.tdb.db).select(run.id, { suggestionIds: [chosen.id], requirement: chosen.requirement, edited: false });
 
     await analyzeRunJob(h.deps(createFakeStages()), run.id);
 
@@ -215,7 +215,7 @@ describe("analyze-run: the survey and the selection", () => {
     const secret = "pw-Sel3cted-Secret";
     const run = await seedRun(h, { lifecycle: "AWAITING_SELECTION", requirement: "", secrets: { password: secret } });
     const edited = `Sign in with the password ${secret} and see the account page.`;
-    await new SuggestionRepository(h.tdb.db).select(run.id, { suggestionId: "S-2", requirement: edited, edited: true });
+    await new SuggestionRepository(h.tdb.db).select(run.id, { suggestionIds: ["S-2"], requirement: edited, edited: true });
     const fake = createFakeStages();
     let analysed = "";
     await analyzeRunJob(
@@ -242,7 +242,7 @@ describe("analyze-run: the survey and the selection", () => {
     } };
     const blank = await seedRun(h, { lifecycle: "AWAITING_SELECTION", requirement: "", options: { autonomousDiscovery: true } });
     const chosen = SEEDED_SUGGESTIONS.suggestions[0]!;
-    await new SuggestionRepository(h.tdb.db).select(blank.id, { suggestionId: chosen.id, requirement: chosen.requirement, edited: false });
+    await new SuggestionRepository(h.tdb.db).select(blank.id, { suggestionIds: [chosen.id], requirement: chosen.requirement, edited: false });
     await analyzeRunJob(h.deps(stages), blank.id);
     const written = await seedRun(h, { options: { autonomousDiscovery: true } });
     await analyzeRunJob(h.deps(stages), written.id);
@@ -262,7 +262,7 @@ describe("analyze-run: the survey and the selection", () => {
     const run = await seedRun(h, { lifecycle: "AWAITING_SELECTION", requirement: "" });
     const chosen = SEEDED_SUGGESTIONS.suggestions[0]!;
     const { run: selected } = await new SuggestionRepository(h.tdb.db).select(run.id, {
-      suggestionId: chosen.id,
+      suggestionIds: [chosen.id],
       requirement: chosen.requirement,
       edited: false,
     });

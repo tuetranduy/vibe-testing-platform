@@ -2,6 +2,7 @@ import {
   MAX_SECRETS,
   MAX_TEST_DATA_ENTRIES,
   SelectSuggestionRequestSchema,
+  composeSelectedRequirement,
   destructiveActionsAllowed,
   extractInlineInputs,
   type StoredTestRunRequest,
@@ -30,15 +31,17 @@ const ENQUEUE_FAILED = "Queue unavailable after selection";
 const notAwaiting = (lifecycle: string) =>
   new HttpError(409, "RUN_NOT_AWAITING_SELECTION", `Run is ${lifecycle}; a suggested test can only be chosen while the run awaits a choice`);
 
-const unknownSuggestion = (id: string) =>
+/** An id the run's set does not have, at the field the body named it in (`suggestionId`, or its place in `suggestionIds`). */
+const unknownSuggestion = (id: string, ids: readonly string[], listed: boolean) =>
   new HttpError(400, "VALIDATION_FAILED", "Request validation failed", [
-    { path: ["suggestionId"], message: `${id} is not one of this run's suggested tests` },
+    { path: listed ? ["suggestionIds", Math.max(0, ids.indexOf(id))] : ["suggestionId"], message: `${id} is not one of this run's suggested tests` },
   ]);
 
 /**
  * A blank-requirement run's suggested tests (spec 2026-09-28-suggest-tests, section 4): read them,
- * and choose one — which becomes the run's requirement and releases the run into analysis. This is
- * the selection gate; D5's confirmation gate follows for the chosen test's criteria.
+ * and choose one — or several (2026-12-13), each then its own criterion — which becomes the run's requirement and
+ * releases the run into analysis. This is the selection gate; D5's confirmation gate follows for the chosen
+ * tests' criteria.
  */
 export class SuggestionService {
   private readonly runs: RunRepository;
@@ -74,9 +77,10 @@ export class SuggestionService {
   }
 
   /**
-   * Chooses a suggested test (its text, or the user's edit of it): section 3's transaction, then
-   * `suggestion.selected`, then the analyze-run job. A queue failure after the transition errors the
-   * run, as confirm does.
+   * Chooses a suggested test (its text, or the user's edit of it) or several, tested as their texts are: section 3's
+   * transaction, then `suggestion.selected`, then the analyze-run job. Several become one requirement, a numbered
+   * test each (composeSelectedRequirement), that the analysis turns into one criterion per test. A queue failure
+   * after the transition errors the run, as confirm does.
    */
   async select(scope: RunScope, runId: string, body: unknown): Promise<TestRunSummary> {
     const run = await this.runs.getRequired(scope, runId);
@@ -84,11 +88,19 @@ export class SuggestionService {
     if (!parsed.success) throw new HttpError(400, "VALIDATION_FAILED", "Request validation failed", zodIssues(parsed.error));
     if (run.lifecycle !== "AWAITING_SELECTION") throw notAwaiting(run.lifecycle);
 
-    const { suggestionId } = parsed.data;
-    const suggestion = (await this.suggestions.get(runId))?.suggestions.find((s) => s.id === suggestionId);
-    if (!suggestion) throw unknownSuggestion(suggestionId);
-    const text = parsed.data.requirement ?? suggestion.requirement;
-    const edited = text !== suggestion.requirement;
+    const { suggestionIds } = parsed.data;
+    const listed = typeof body === "object" && body !== null && "suggestionIds" in body;
+    const set = await this.suggestions.get(runId);
+    const chosen = suggestionIds.map((id) => {
+      const suggestion = set?.suggestions.find((s) => s.id === id);
+      if (!suggestion) throw unknownSuggestion(id, suggestionIds, listed);
+      return suggestion;
+    });
+    const [first] = chosen;
+    if (!first) throw unknownSuggestion("(none)", suggestionIds, listed); // the contract requires one; for the type checker
+    const several = chosen.length > 1;
+    const text = several ? composeSelectedRequirement(chosen) : parsed.data.requirement ?? first.requirement;
+    const edited = !several && text !== first.requirement;
     const secretRepo = new SecretRepository(this.deps.db);
     // Credentials written into the chosen text are used, not ignored (V1.3.1), as at creation: passwords become
     // the run's secrets (encrypted here) and leave the text, emails and usernames become its test data.
@@ -97,11 +109,11 @@ export class SuggestionService {
 
     let selected: Awaited<ReturnType<SuggestionRepository["select"]>>;
     try {
-      selected = await this.suggestions.select(runId, { suggestionId, requirement, edited });
+      selected = await this.suggestions.select(runId, { suggestionIds, requirement, edited });
     } catch (err) {
       // Lost a race: another selection, a cancel or the reaper moved the run first.
       if (err instanceof StaleTransitionError) throw notAwaiting(err.actual);
-      if (err instanceof UnknownSuggestionError) throw unknownSuggestion(suggestionId);
+      if (err instanceof UnknownSuggestionError) throw unknownSuggestion(err.suggestionId, suggestionIds, listed);
       throw err;
     }
     observeStage(this.deps.metrics, "AWAITING_SELECTION", run.lifecycleChangedAt, selected.run.lifecycleChangedAt);
@@ -110,8 +122,8 @@ export class SuggestionService {
       runId,
       stage: "AWAITING_SELECTION", // the lifecycle the choice was made in, as criteria.confirmed does
       type: "suggestion.selected",
-      message: `Suggestion ${suggestionId} selected${edited ? " (edited)" : ""}`,
-      payload: { suggestionId, edited },
+      message: several ? `Suggestions ${suggestionIds.join(", ")} selected` : `Suggestion ${first.id} selected${edited ? " (edited)" : ""}`,
+      payload: { suggestionId: first.id, ...(several && { suggestionIds }), edited },
     });
 
     try {

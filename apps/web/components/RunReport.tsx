@@ -92,14 +92,29 @@ export function RunReport({ runId, artifacts, steps, cancelReason = null, llm = 
 
   const { report } = state;
   const general = report.diagnostics.filter((d) => d.criterionId === null);
+  /** "Find test ideas" (2026-12-13): the suggested tests chosen for this run. */
+  const chosen = report.selectedSuggestions ?? [];
   return (
     <>
       <ReportSummary report={report} cancelReason={cancelReason} llm={llm} />
+      {chosen.length > 0 && (
+        <Card as="section" aria-labelledby="selected-ideas-title">
+          <h2 id="selected-ideas-title" className="text-sm font-semibold">
+            {chosen.length === 1 ? "Selected idea" : `Selected ideas (${chosen.length})`}
+          </h2>
+          <ul className="grid list-disc gap-1 pl-5 text-sm text-muted-foreground">
+            {chosen.map((idea) => (
+              <li key={idea.id}>{idea.title}{idea.edited && " (edited)"}</li>
+            ))}
+          </ul>
+          {chosen.length > 1 && <p className="text-sm text-muted-foreground">Each idea was tested as its own criterion.</p>}
+        </Card>
+      )}
       {report.discovery && (
         <Card as="section" aria-labelledby="discovery-report-title">
           <h2 id="discovery-report-title" className="text-sm font-semibold">Browser Use discovery</h2>
           <p className="text-sm text-muted-foreground">{discoveryOutcomeText(report.discovery, report.discovery.context)}</p>
-          {report.discovery.selectedSuggestion && <p className="text-sm text-muted-foreground">
+          {report.discovery.selectedSuggestion && chosen.length === 0 && <p className="text-sm text-muted-foreground">
             Selected idea · {report.discovery.selectedSuggestion.title}{report.discovery.selectedSuggestion.edited && " (edited)"}.
             The results below reflect the reviewed criteria.
           </p>}

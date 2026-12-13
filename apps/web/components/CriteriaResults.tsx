@@ -124,6 +124,11 @@ function CriterionRow({ runId, result: r, criterion, expanded, onToggle, diagnos
                 Non-critical
               </span>
             )}
+            {criterion?.suggestion && (
+              <span className="mr-2 inline-flex items-center rounded-full border border-input px-2 py-px text-xs font-[560] text-muted-foreground" title="The suggested test this criterion checks">
+                Idea · {criterion.suggestion.title}
+              </span>
+            )}
             {criterion && isInferred(criterion) && (
               <span className="mr-2 inline-flex items-center rounded-full border border-input px-2 py-px text-xs font-[560] text-muted-foreground ml-[0.35rem]" title={criterion.rationale ?? undefined}>
                 {ADDED_BY_PLATFORM}

@@ -68,6 +68,8 @@ export function renderReportMarkdown(report: TestReport): string {
   const out: string[] = [];
   const statementOf = new Map((report.requirement?.criteria ?? []).map((c) => [c.id, c.statement]));
   const addedIds = new Set((report.requirement?.criteria ?? []).filter(isInferred).map((c) => c.id));
+  const ideaOf = new Map((report.requirement?.criteria ?? []).flatMap((c) => (c.suggestion ? [[c.id, c.suggestion] as const] : [])));
+  const chosen = report.selectedSuggestions ?? [];
   const push = (...lines: string[]) => out.push(...lines);
 
   push("# Test report", "");
@@ -94,7 +96,15 @@ export function renderReportMarkdown(report: TestReport): string {
         ? `The standard survey supplied the test ideas (${outcome}).`
         : `${acceptedCount} of ${candidateCount} candidate ideas were offered for review. They are hypotheses until the selected test runs.`, "");
     const selected = report.discovery.selectedSuggestion;
-    if (selected) push(`Selected idea · ${escapeMarkdown(selected.title)}${selected.edited ? " (edited)" : ""}`, "");
+    // The chosen ideas have their own section when the report lists them.
+    if (selected && chosen.length === 0) push(`Selected idea · ${escapeMarkdown(selected.title)}${selected.edited ? " (edited)" : ""}`, "");
+  }
+
+  // "Find test ideas" (2026-12-13): which suggested tests the user chose for this run.
+  if (chosen.length > 0) {
+    push(chosen.length === 1 ? "## Selected idea" : `## Selected ideas (${chosen.length})`, "");
+    for (const idea of chosen) push(`- ${escapeMarkdown(idea.title)}${idea.edited ? " (edited)" : ""}`);
+    push("");
   }
 
   if (report.requirement) {
@@ -132,6 +142,8 @@ export function renderReportMarkdown(report: TestReport): string {
     const statement = statementOf.get(c.criterionId) ?? `Criterion ${c.criterionId}`;
     push(`### ${escapeMarkdown(c.criterionId)} — ${STATUS[c.status]}${c.critical ? "" : " (non-critical)"}${addedIds.has(c.criterionId) ? " (added by the platform)" : ""}`, "");
     push(escapeMarkdown(statement), "");
+    const idea = ideaOf.get(c.criterionId);
+    if (idea) push(`- **Idea:** ${escapeMarkdown(idea.title)}`);
     push(`- **How it was decided:** ${escapeMarkdown(confirmation(c))}`);
     push(`- **Expected:** ${escapeMarkdown(c.expected)}`);
     push(`- **Actual:** ${c.actual ? escapeMarkdown(c.actual) : "—"}`);

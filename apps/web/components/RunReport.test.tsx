@@ -51,6 +51,25 @@ describe("RunReport", () => {
     expect(screen.getByText("The site loaded slowly on the first visit.")).toBeInTheDocument();
   });
 
+  it("lists the ideas chosen for the run, and tags each result with its idea (2026-12-13)", async () => {
+    const base = reportFixture();
+    const requirement = {
+      ...base.requirement!,
+      criteria: base.requirement!.criteria.map((c, i) => ({ ...c, suggestion: { id: `S-${i + 1}`, title: `Idea number ${i + 1}` } })),
+    };
+    reportFetch(() => json(200, {
+      ...base,
+      requirement,
+      selectedSuggestions: [{ id: "S-1", title: "Idea number 1", edited: false }, { id: "S-2", title: "Idea number 2", edited: false }],
+    }));
+    renderReport();
+    const section = await screen.findByRole("region", { name: "Selected ideas (2)" });
+    expect(within(section).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["Idea number 1", "Idea number 2"]);
+    expect(within(section).getByText("Each idea was tested as its own criterion.")).toBeInTheDocument();
+    const row = screen.getByRole("button", { name: /^AC-1\b/ }).closest("li")!;
+    expect(within(row).getByText("Idea · Idea number 1")).toBeInTheDocument();
+  });
+
   it("tags non-critical results and says the verdict ignores the ones that did not pass (V1.1)", async () => {
     const base = reportFixture();
     const criteria = base.criteria.map((c) => (c.criterionId === "AC-2" ? { ...c, critical: false } : c));

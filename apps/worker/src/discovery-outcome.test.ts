@@ -41,6 +41,16 @@ describe("the outcome of a run that executed a selected Browser Use suggestion",
     expect(await samples(registry)).toEqual([]);
   });
 
+  it("several ideas chosen together count once when any of them came from Browser Use (2026-12-13)", async () => {
+    const registry = new Registry();
+    const metrics = createWorkerMetrics(registry);
+    const several = { ...set("S-1"), selected: { suggestionId: "S-1", suggestionIds: ["S-1", "S-2"], edited: false } } as SuggestionSet;
+    await recordSelectedDiscoveryOutcome({ metrics, logger }, run(true), "COMPLETED", "PASSED", async () => several);
+    expect(await samples(registry)).toEqual([
+      expect.objectContaining({ value: 1, labels: { lifecycle: "COMPLETED", verdict: "PASSED", edited: "false" } }),
+    ]);
+  });
+
   it("never fails the run when its suggestions cannot be read", async () => {
     const metrics = createWorkerMetrics(new Registry());
     await expect(recordSelectedDiscoveryOutcome({ metrics, logger }, run(true), "COMPLETED", "PASSED", async () => {

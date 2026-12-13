@@ -17,6 +17,7 @@ import type { SurveyLink } from "../survey/links";
 import type { AutonomousSurveyDeps } from "../discovery/run-job";
 import { readSite, type SiteRead, type SurveySandbox, type SurveyStore } from "../survey/site-reader";
 import { discoverRequirementRoutes } from "./discovery-routes";
+import { chosenIdeasOf, ideaIssues, onePerIdea, replaceWithFallback, statedOnly, type ChosenIdea } from "./ideas";
 import { validateInsights, type RequirementInsights } from "./insights";
 import { WHOLE_REQUIREMENT_NOTE, groundInferred, salvage, wholeRequirementFallback } from "./intent";
 import { CompilerOutputSchema, type CompilerOutput } from "./model-output";
@@ -42,6 +43,11 @@ export interface CompileRequirementInput {
   site?: { pages: SitePage[]; screenshot: Buffer | null };
   /** Phase B: routes Browser Use observed for this requirement (sanitized, at most 4). */
   discoveryRoutes?: DiscoveryRoute[];
+  /**
+   * "Find test ideas" with several ideas chosen (2026-12-13): the tests `originalText` holds, in order (chosenIdeasOf).
+   * Each becomes exactly one criterion naming its suggestion. Absent or fewer than 2: the requirement is one text.
+   */
+  ideas?: ChosenIdea[];
 }
 
 /** A compiled draft plus the advisory insights (V1.3): site checks and suggested test data. */
@@ -71,7 +77,8 @@ function tidy(output: CompilerOutput): CompilerOutput {
  * left out criterion by criterion, and when nothing is left the requirement is judged as a whole: an answer that
  * matches the output schema never fails the analysis.
  */
-function settle(raw: CompilerOutput, source: Source, pagesRead: boolean, final: boolean): Settled {
+function settle(raw: CompilerOutput, source: Source, pagesRead: boolean, final: boolean, ideas?: readonly ChosenIdea[]): Settled {
+  if (ideas && ideas.length > 1) return settleIdeas(raw, source, final, ideas);
   const grounded = groundInferred(tidy(raw), { pagesRead, secretNames: source.secretNames, routeCount: source.routeCount ?? 0 });
   const notes = [...grounded.notes];
   const whole = (output: CompilerOutput): Settled => {
@@ -93,6 +100,37 @@ function settle(raw: CompilerOutput, source: Source, pagesRead: boolean, final: 
     notes.push(...kept.notes);
     output = kept.output;
   }
+}
+
+/**
+ * Several chosen tests (2026-12-13): exactly one stated criterion per test, in the tests' order (see ideas.ts). Before
+ * the last answer any fault is worth the correction round; on the last, a test that still has no valid check is judged
+ * as a whole, so the run keeps one criterion for every test the user chose.
+ */
+function settleIdeas(raw: CompilerOutput, source: Source, final: boolean, ideas: readonly ChosenIdea[]): Settled {
+  const stated = statedOnly(tidy(raw));
+  const notes = [...stated.notes];
+  if (!final) {
+    const issues = ideaIssues(stated.output, ideas);
+    if (issues.length > 0) return { ok: false, issues };
+  }
+  const one = onePerIdea(stated.output, ideas);
+  notes.push(...one.notes);
+  let output = one.output;
+  // Each pass replaces at least one criterion by its test judged as a whole (always valid): it ends within the tests count.
+  for (let pass = 0; pass <= ideas.length; pass++) {
+    const result = postValidate(output, source);
+    if (result.ok) return { ok: true, draft: result.draft, output, notes };
+    if (!final) return result;
+    const named = result.issues.map((issue) => /^criteria\.(\d+)\b/.exec(issue)?.[1]);
+    const positions = new Set(named.every((i) => i !== undefined) ? named.map(Number) : ideas.map((_idea, k) => k));
+    const replaced = replaceWithFallback(output, ideas, positions);
+    if (replaced.notes.length === 0) return result;
+    notes.push(...replaced.notes);
+    output = replaced.output;
+  }
+  const last = postValidate(output, source);
+  return last.ok ? { ok: true, draft: last.draft, output, notes } : last;
 }
 
 /** Every issue names a criterion (`criteria.<i>.…`) the analysis added. */
@@ -130,6 +168,7 @@ export async function compileRequirement(llm: RequirementLlm, input: CompileRequ
   // A blank requirement is surveyed, never compiled: analysis only runs on a chosen text.
   if (input.originalText.trim() === "") throw new ContractError("The requirement is empty: there is nothing to compile");
   const routes = input.discoveryRoutes ?? [];
+  const ideas = input.ideas && input.ideas.length > 1 ? input.ideas : undefined;
   const source = {
     originalText: input.originalText, testData: input.testData, secretNames: input.secretNames, pages: input.site?.pages, routeCount: routes.length,
   };
@@ -143,6 +182,7 @@ export async function compileRequirement(llm: RequirementLlm, input: CompileRequ
     pages: input.redact(pages) as typeof pages,
     hasScreenshot: screenshot !== null,
     discoveryRoutes: input.redact(routes) as typeof routes,
+    ...(ideas && { ideas: ideas.map((idea) => ({ title: String(input.redact(idea.title)) })) }),
   });
   const content: string | LlmContentPart[] = screenshot
     ? [
@@ -156,7 +196,7 @@ export async function compileRequirement(llm: RequirementLlm, input: CompileRequ
     system: REQUIREMENT_SYSTEM_PROMPT,
     messages: [{ role: "user", content }],
     check: (output, context) => {
-      const result = settle(output, source, pages.length > 0, context.corrected);
+      const result = settle(output, source, pages.length > 0, context.corrected, ideas);
       return result.ok ? [] : result.issues;
     },
     stage: "ANALYZING_REQUIREMENT",
@@ -165,7 +205,7 @@ export async function compileRequirement(llm: RequirementLlm, input: CompileRequ
     deadlineAt: input.deadlineAt ?? null,
     redact: input.redact,
   });
-  const result = settle(data, source, pages.length > 0, true);
+  const result = settle(data, source, pages.length > 0, true, ideas);
   // Unreachable in practice (`check` already passed), but never hand an invalid draft on.
   if (!result.ok) throw new ContractError(`Compiled requirement is invalid: ${result.issues.join("; ")}`);
   const masked = (text: string | null | undefined) => (text ? { text: clip(String(input.redact(text)), 300) } : null);
@@ -183,8 +223,11 @@ export async function compileRequirement(llm: RequirementLlm, input: CompileRequ
       const why = masked(rationale);
       const assumed = masked(assumption);
       const route = routeOfCriterion(i);
+      // Several chosen tests: criterion i checks test i (settleIdeas keeps exactly one each, in order).
+      const idea = ideas?.[i];
       return {
         ...rest,
+        ...(idea && { suggestion: { id: idea.suggestionId, title: String(input.redact(idea.title)).slice(0, 80) } }),
         ...(why ? { rationale: why.text } : {}),
         ...(assumed ? { assumption: assumed.text } : {}),
         ...(route && { discovery: { engine: "browser_use" as const, relevantPaths: route.relevantPaths }, critical: !anyOtherCritical }),
@@ -327,6 +370,7 @@ export function createAnalyzeStage(deps: AnalyzeStageDeps = {}): (ctx: StageCont
           read: found.pages, screenshot: null }
       : read;
     if (deps.site || found) await ctx.boundary(); // the site read took time: re-check cancel before the model call
+    const ideas = chosenIdeasOf(ctx.request);
     const { insights, ...draft } = await compileRequirement(llm, {
       runId: ctx.runId,
       originalText: ctx.request.requirement,
@@ -338,6 +382,7 @@ export function createAnalyzeStage(deps: AnalyzeStageDeps = {}): (ctx: StageCont
       redact: ctx.redact,
       ...(site.read.length > 0 ? { site: { pages: site.read, screenshot: site.screenshot } } : {}),
       ...(found && found.discovery.routes.length > 0 ? { discoveryRoutes: found.discovery.routes } : {}),
+      ...(ideas && { ideas }),
     });
     return {
       ...draft,

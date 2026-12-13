@@ -65,7 +65,12 @@ export const TestEventSchema = z.discriminatedUnion("type", [
       suggestions: z.array(z.object({ id: SuggestionIdSchema, title: z.string().max(80) })).max(8),
     }),
   ),
-  ev("suggestion.selected", z.object({ suggestionId: SuggestionIdSchema, edited: z.boolean() })),
+  ev("suggestion.selected", z.object({
+    suggestionId: SuggestionIdSchema,
+    /** Several chosen together (2026-12-13), in order, starting with `suggestionId`; absent when one was chosen. */
+    suggestionIds: z.array(SuggestionIdSchema).max(8).optional(),
+    edited: z.boolean(),
+  })),
   ev("discovery.started", z.strictObject({ engine: z.literal("browser_use") })),
   ev("discovery.progress", DiscoveryProgressSchema),
   ev("discovery.completed", DiscoverySummarySchema),

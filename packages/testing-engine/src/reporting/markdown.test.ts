@@ -169,4 +169,17 @@ describe("renderReportMarkdown (V1.1 F6)", () => {
     expect(partial).toContain("- **Partial report:**");
     expect(partial).toContain("- **Error:** TIMEOUT — Hard deadline");
   });
+
+  it("lists the ideas chosen for the run and names each criterion's idea (2026-12-13)", () => {
+    const base = report();
+    const criteria = base.requirement!.criteria.map((c, i) => ({ ...c, suggestion: { id: `S-${i + 1}`, title: `Idea ${i + 1}` } }));
+    const text = renderReportMarkdown({
+      ...base,
+      requirement: { ...base.requirement!, criteria },
+      selectedSuggestions: [{ id: "S-1", title: "Idea 1", edited: false }, { id: "S-2", title: "Idea 2", edited: false }],
+    });
+    expect(text).toContain("## Selected ideas (2)\n\n- Idea 1\n- Idea 2");
+    expect(text).toContain("- **Idea:** Idea 1");
+    expect(renderReportMarkdown(base)).not.toContain("Selected idea");
+  });
 });

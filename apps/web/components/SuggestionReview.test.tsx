@@ -96,6 +96,57 @@ describe("SuggestionReview", () => {
     expect(JSON.parse(String(post[1]!.body))).toEqual({ suggestionId: "S-1" });
   });
 
+  it("multi-select (2026-12-13): 'Test N selected' needs at least one idea and sends the ticked ones in list order", async () => {
+    const user = userEvent.setup();
+    const { fetch, onSelected } = renderReview({
+      [`GET ${SUGGESTIONS}`]: () => json(200, suggestionsFixture()),
+      [`POST ${SELECT}`]: () => json(202, summaryFixture({ lifecycle: "ANALYZING_REQUIREMENT" })),
+    });
+    const none = await screen.findByRole("button", { name: "Test selected" });
+    expect(none).toBeDisabled();
+    expect(none).toHaveAccessibleDescription("Select at least one idea to test.");
+
+    await user.click(screen.getByRole("checkbox", { name: "Select Search for a product" }));
+    await user.click(screen.getByRole("checkbox", { name: "Select Add a product to the cart" }));
+    const two = screen.getByRole("button", { name: "Test 2 selected" });
+    expect(two).toHaveAccessibleDescription("2 ideas selected: each becomes its own check in this run.");
+    await user.click(two);
+
+    await waitFor(() => expect(onSelected).toHaveBeenCalledWith(expect.objectContaining({ lifecycle: "ANALYZING_REQUIREMENT" })));
+    const post = fetch.mock.calls.find(([, init]) => init?.method === "POST")!;
+    expect(JSON.parse(String(post[1]!.body))).toEqual({ suggestionIds: ["S-1", "S-2"] });
+  });
+
+  it("one ticked idea is sent as a single choice; unticking it disables the action again", async () => {
+    const user = userEvent.setup();
+    const { fetch } = renderReview({
+      [`GET ${SUGGESTIONS}`]: () => json(200, suggestionsFixture()),
+      [`POST ${SELECT}`]: () => json(202, summaryFixture({ lifecycle: "ANALYZING_REQUIREMENT" })),
+    });
+    const box = await screen.findByRole("checkbox", { name: "Select Search for a product" });
+    await user.click(box);
+    await user.click(box);
+    expect(screen.getByRole("button", { name: "Test selected" })).toBeDisabled();
+    await user.click(box);
+    await user.click(screen.getByRole("button", { name: "Test 1 selected" }));
+    await waitFor(() => expect(fetch.mock.calls.some(([, init]) => init?.method === "POST")).toBe(true));
+    const post = fetch.mock.calls.find(([, init]) => init?.method === "POST")!;
+    expect(JSON.parse(String(post[1]!.body))).toEqual({ suggestionId: "S-2" });
+  });
+
+  it("shows a failed 'Test N selected' as an alert and lets the user try again", async () => {
+    const user = userEvent.setup();
+    renderReview({
+      [`GET ${SUGGESTIONS}`]: () => json(200, suggestionsFixture()),
+      [`POST ${SELECT}`]: () => json(409, { code: "RUN_NOT_AWAITING_SELECTION", message: "Run is CANCELLED; a suggested test can only be chosen while the run awaits a choice" }),
+    });
+    await user.click(await screen.findByRole("checkbox", { name: "Select Search for a product" }));
+    await user.click(screen.getByRole("checkbox", { name: "Select Empty the cart" }));
+    await user.click(screen.getByRole("button", { name: "Test 2 selected" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/run is cancelled/i);
+    expect(screen.getByRole("button", { name: "Test 2 selected" })).toBeEnabled();
+  });
+
   it("refuses a text under 10 characters inline, without a request", async () => {
     const user = userEvent.setup();
     const { fetch } = renderReview({ [`GET ${SUGGESTIONS}`]: () => json(200, suggestionsFixture()) });

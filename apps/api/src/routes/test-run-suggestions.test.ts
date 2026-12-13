@@ -194,6 +194,60 @@ describe("POST /v1/test-runs/:runId/suggestions/select", () => {
     expect((await new RunRepository(t.tdb.db).getById(runId)).request.requirement).toBe("");
   });
 
+  it("several ids (2026-12-13): one requirement, a numbered test each; the request names them; one event lists them", async () => {
+    const runId = await blankRun();
+    const res = await select(runId, { suggestionIds: ["S-2", "S-1"] });
+
+    expect(res.statusCode).toBe(202);
+    expect(TestRunSummarySchema.parse(res.json()).lifecycle).toBe("ANALYZING_REQUIREMENT");
+    expect(t.queue.afterSelection).toEqual([runId]);
+    const run = await new RunRepository(t.tdb.db).getById(runId);
+    const [s1, s2] = DRAFT.suggestions;
+    expect(run.request.requirement).toBe(
+      `Test 1 of 2: ${s2!.title}\n${s2!.requirement}\n\nTest 2 of 2: ${s1!.title}\n${s1!.requirement}`,
+    );
+    expect(run.request.selectedIdeas).toEqual([{ suggestionId: "S-2", title: s2!.title }, { suggestionId: "S-1", title: s1!.title }]);
+    const events = await new EventRepository(t.tdb.db).listAfter(runId, 0, 50);
+    expect(events.at(-1)).toMatchObject({
+      type: "suggestion.selected",
+      message: "Suggestions S-2, S-1 selected",
+      payload: { suggestionId: "S-2", suggestionIds: ["S-2", "S-1"], edited: false },
+    });
+    expect(SuggestionSetResponseSchema.parse((await getSuggestions(runId)).json()).selected).toEqual({
+      suggestionId: "S-2", suggestionIds: ["S-2", "S-1"], edited: false,
+    });
+  });
+
+  it("a list of one id is the single selection, as before", async () => {
+    const runId = await blankRun();
+    expect((await select(runId, { suggestionIds: ["S-1"] })).statusCode).toBe(202);
+    const run = await new RunRepository(t.tdb.db).getById(runId);
+    expect(run.request.requirement).toBe(DRAFT.suggestions[0]!.requirement);
+    expect(run.request.selectedIdeas).toBeUndefined();
+    expect(SuggestionSetResponseSchema.parse((await getSuggestions(runId)).json()).selected).toEqual({ suggestionId: "S-1", edited: false });
+  });
+
+  it("400 for an unknown id among several, naming its place; nothing changes", async () => {
+    const runId = await blankRun();
+    const res = await select(runId, { suggestionIds: ["S-1", "S-7"] });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ code: "VALIDATION_FAILED", issues: [{ path: ["suggestionIds", 1] }] });
+    expect((await new RunRepository(t.tdb.db).getById(runId)).lifecycle).toBe("AWAITING_SELECTION");
+    expect(t.queue.afterSelection).toEqual([]);
+  });
+
+  it.each([
+    ["an empty list", { suggestionIds: [] }],
+    ["an id chosen twice", { suggestionIds: ["S-1", "S-1"] }],
+    ["edited text with several ids", { suggestionIds: ["S-1", "S-2"], requirement: "A user can search for products by name." }],
+  ])("400 for %s", async (_name, body) => {
+    const runId = await blankRun();
+    const res = await select(runId, body);
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ code: "VALIDATION_FAILED" });
+    expect((await new RunRepository(t.tdb.db).getById(runId)).request.requirement).toBe("");
+  });
+
   it("400 for a body without a suggestion id", async () => {
     const res = await select(await blankRun(), { requirement: "A user can search for products by name." });
     expect(res.statusCode).toBe(400);

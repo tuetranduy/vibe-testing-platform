@@ -63,7 +63,10 @@ The message may also list numbered routes that a separate browser agent (Browser
 - A criterion from a route has a structured "expectedOutcome" (never "semantic") and its facts declared. "Never invent wording", "Never invent numbers", and the rules against destructive actions and missing credentials apply unchanged. Its "siteChecks" entry may say "unclear" when the pages read do not show it.
 - Leave "discoveryRoute" out of every other criterion.
 
-- "testData": for every "test_data" precondition key that is not among the test data keys available, a value the test can use: {"key": that key, "value": the value, "description": what it is for, "fromSite": true when the value is taken from the pages (e.g. a product name they list), else false}. Prefer a value the pages show; otherwise a realistic, obviously fictional one (email addresses at example.com, phone numbers 555-01xx). Never a password, token or any other credential: those are secrets, never test data.`;
+- "testData": for every "test_data" precondition key that is not among the test data keys available, a value the test can use: {"key": that key, "value": the value, "description": what it is for, "fromSite": true when the value is taken from the pages (e.g. a product name they list), else false}. Prefer a value the pages show; otherwise a realistic, obviously fictional one (email addresses at example.com, phone numbers 555-01xx). Never a password, token or any other credential: those are secrets, never test data.
+
+Several chosen tests (when the message lists them):
+The requirement may be several separate tests the user chose together, each under a heading "Test <n> of <count>: <title>". Then return exactly one criterion for each test, in the tests' order, and no other criteria: the one check that best shows that test's own text holds (the outcome it says the user sees). Give each criterion "idea": its test's number, and copy its "sourceText" from that test's own text (below its heading), never from another test or a heading. Add no inferred criteria. Every other rule applies to each test unchanged. Leave "idea" out when no tests are listed.`;
 
 export interface RequirementPromptInput {
   originalText: string;
@@ -76,6 +79,8 @@ export interface RequirementPromptInput {
   hasScreenshot?: boolean;
   /** Phase B: routes Browser Use observed for the requirement; absent or empty: none. */
   discoveryRoutes?: DiscoveryRoute[];
+  /** Several chosen tests (2026-12-13), in order: the requirement holds a heading for each. Absent or fewer than 2: none. */
+  ideas?: readonly { title: string }[];
 }
 
 export function buildRequirementPrompt(input: RequirementPromptInput): string {
@@ -87,6 +92,13 @@ export function buildRequirementPrompt(input: RequirementPromptInput): string {
     input.originalText,
     "REQUIREMENT>>>",
     "",
+    ...((input.ideas ?? []).length > 1
+      ? [
+          `The requirement is ${input.ideas!.length} separate tests the user chose; return exactly one criterion for each, in this order, with "idea": the test's number:`,
+          ...input.ideas!.map((idea, i) => `${i + 1}. ${idea.title}`),
+          "",
+        ]
+      : []),
     `Test data keys available: ${list(input.testDataKeys)}`,
     `Secret names available: ${list(input.secretNames)}`,
     ...inlineInputsLine(input.inlineInputs),

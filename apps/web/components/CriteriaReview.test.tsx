@@ -37,6 +37,17 @@ describe("CriteriaReview", () => {
     expect(within(cards[2]!).getByText("The page feels fast")).toBeInTheDocument();
   });
 
+  it("names the suggested test a criterion checks when several were chosen (2026-12-13)", async () => {
+    const req = requirementFixture();
+    const criteria = req.criteria.map((c, i) => (i === 0 ? { ...c, suggestion: { id: "S-2" as const, title: "Search for a product" } } : c));
+    routeFetch({ [`GET ${CRITERIA}`]: () => json(200, { ...req, criteria }) });
+    render(<CriteriaReview runId="run_1" onConfirmed={() => {}} />);
+    const cards = await screen.findAllByRole("article");
+    expect(within(cards[0]!).getByText("Search for a product")).toBeInTheDocument();
+    expect(within(cards[0]!).getByText(/From the idea/)).toBeInTheDocument();
+    expect(within(cards[1]!).queryByText(/From the idea/)).not.toBeInTheDocument();
+  });
+
   it("highlights ambiguous criteria with the reason and suggestions, and AI-judged ones", async () => {
     routeFetch({ [`GET ${CRITERIA}`]: () => json(200, requirementFixture()) });
     render(<CriteriaReview runId="run_1" onConfirmed={() => {}} />);

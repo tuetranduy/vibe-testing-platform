@@ -1,4 +1,4 @@
-import { SuggestionSetSchema, type SuggestionSet, type SuggestionSetDraft } from "@platform/contracts";
+import { SuggestionSetSchema, type SelectedIdea, type SuggestionSet, type SuggestionSetDraft } from "@platform/contracts";
 import { eq } from "drizzle-orm";
 import type { Executor } from "./client";
 import { NotFoundError, StaleTransitionError, UnknownSuggestionError } from "./errors";
@@ -6,8 +6,12 @@ import { RunRepository, type TestRun } from "./run-repository";
 import { runSuggestions, testRuns } from "./schema";
 
 export interface SelectSuggestionInput {
-  suggestionId: string;
-  /** The text the run will test: the suggestion's own, or the user's edit (redacted by key by the API). */
+  /** The chosen suggestions, in order: one, or several tested together (2026-12-13). */
+  suggestionIds: string[];
+  /**
+   * The text the run will test: the suggestion's own, or the user's edit (redacted by key by the API); for several,
+   * their texts as composeSelectedRequirement writes them.
+   */
   requirement: string;
   edited: boolean;
 }
@@ -32,8 +36,10 @@ export class SuggestionRepository {
   /**
    * Selecting writes the requirement, in one transaction under the run's row lock: the set's
    * `selected`, the run's `request_json.requirement`, and AWAITING_SELECTION → ANALYZING_REQUIREMENT
-   * with a fresh heartbeat (so the reaper leaves the run alone until the worker picks it up).
-   * A run no longer AWAITING_SELECTION → StaleTransitionError, and nothing is written.
+   * with a fresh heartbeat (so the reaper leaves the run alone until the worker picks it up). Several suggestions
+   * chosen together are also named on the request (`selectedIdeas`, ids and titles), for the analysis to split.
+   * A run no longer AWAITING_SELECTION → StaleTransitionError, an id not in the set → UnknownSuggestionError,
+   * and nothing is written.
    */
   async select(runId: string, input: SelectSuggestionInput): Promise<{ run: TestRun; set: SuggestionSet }> {
     return this.db.transaction(async (tx) => {
@@ -44,13 +50,25 @@ export class SuggestionRepository {
       const [row] = await tx.select().from(runSuggestions).where(eq(runSuggestions.runId, runId));
       if (!row) throw new NotFoundError("SuggestionSet", runId);
       const current = SuggestionSetSchema.parse(row.json);
-      if (!current.suggestions.some((s) => s.id === input.suggestionId)) throw new UnknownSuggestionError(input.suggestionId);
+      const chosen = input.suggestionIds.map((id) => {
+        const suggestion = current.suggestions.find((s) => s.id === id);
+        if (!suggestion) throw new UnknownSuggestionError(id);
+        return suggestion;
+      });
+      const [first] = chosen;
+      if (!first) throw new UnknownSuggestionError("(none)");
 
-      const set = SuggestionSetSchema.parse({ ...current, selected: { suggestionId: input.suggestionId, edited: input.edited } });
+      const several = chosen.length > 1;
+      const selected = { suggestionId: first.id, ...(several && { suggestionIds: chosen.map((s) => s.id) }), edited: input.edited };
+      const set = SuggestionSetSchema.parse({ ...current, selected });
       const now = new Date();
       await tx.update(runSuggestions).set({ json: set, updatedAt: now }).where(eq(runSuggestions.runId, runId));
       const runs = new RunRepository(tx);
       await runs.setRequirement(runId, input.requirement);
+      if (several) {
+        const ideas: SelectedIdea[] = chosen.map((s) => ({ suggestionId: s.id, title: s.title }));
+        await runs.setSelectedIdeas(runId, ideas);
+      }
       const run = await runs.transition(runId, "AWAITING_SELECTION", "ANALYZING_REQUIREMENT", { heartbeatAt: now });
       return { run, set };
     });
