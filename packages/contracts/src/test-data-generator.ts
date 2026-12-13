@@ -43,6 +43,12 @@ const has = (words: string, ...terms: string[]) => terms.some((t) => new RegExp(
 export const isEmailKey = (key: string): boolean => has(keyWords(key), "email", "e ?mail", "mail");
 
 /**
+ * Whether a key names a username: "newUsername", "user_name", "loginName", "nickname", "handle". A bare "login" is left
+ * out (loginUrl, loginButton); every term here gets `qa_<token>` from generateTestDataValue.
+ */
+export const isUsernameKey = (key: string): boolean => has(keyWords(key), "username", "user name", "login name", "nickname", "handle");
+
+/**
  * An email address this generator made up (`qa.<token>@example.com`). A generated Playwright test gives each one a new
  * token every time it runs (KI-077): the account the run created with it exists from then on.
  */

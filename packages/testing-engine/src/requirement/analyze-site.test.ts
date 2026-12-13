@@ -1,4 +1,4 @@
-import type { StoredTestRunRequest, TestDataValue } from "@platform/contracts";
+import { MADE_UP_USERNAME, type StoredTestRunRequest, type TestDataValue } from "@platform/contracts";
 import { FakeTransport, LlmClient } from "@platform/llm";
 import { createRunRedactor } from "@platform/security";
 import type { Page } from "playwright-core";
@@ -284,6 +284,42 @@ describe("validateInsights", () => {
     });
     expect(JSON.stringify(out)).not.toContain(secret);
     expect(out.testData[0]).toMatchObject({ key: "email", source: "GENERATED" });
+  });
+
+  describe("a made-up username is the platform's, unique to the run (KI-077)", () => {
+    // run_0mxla6j61e3fae65dd42e85af: the model's "shopper_test_01" was registered by exploration, so the rerun's sign-up
+    // was refused as taken and the generated test (no qa_<token> to renew) logged in to exploration's account.
+    const withUsername = (originalText = TEXT) =>
+      ({
+        originalText,
+        criteria: [{ ...answer.criteria[0], id: "AC-1", critical: true, preconditions: [{ kind: "test_data", ref: "newUsername", description: "A fresh username" }] }],
+        facts: answer.facts,
+      }) as never;
+    const suggest = (value: string, opts: { fromSite?: boolean; siteRead?: boolean; text?: string } = {}) =>
+      validateInsights({
+        ...base,
+        draft: withUsername(opts.text),
+        siteRead: opts.siteRead ?? true,
+        output: { siteChecks: [], testData: [{ key: "newUsername", value, description: "Username to register", fromSite: opts.fromSite ?? false }] },
+      }).testData[0];
+
+    it("the model's invented username is replaced by qa_<token>, keeping its description", () => {
+      expect(suggest("shopper_test_01")).toEqual({
+        key: "newUsername",
+        value: expect.stringMatching(MADE_UP_USERNAME),
+        description: "Username to register",
+        source: "GENERATED",
+      });
+    });
+
+    it("a username the pages show (a demo account) is kept", () => {
+      expect(suggest("standard_user", { fromSite: true })).toMatchObject({ value: "standard_user", source: "SITE" });
+    });
+
+    it("a username the requirement names is kept, even when no page was read", () => {
+      const text = "Log in as Shopper_Test_01 and open the order history";
+      expect(suggest("shopper_test_01", { text, siteRead: false })).toMatchObject({ value: "shopper_test_01", source: "GENERATED" });
+    });
   });
 });
 

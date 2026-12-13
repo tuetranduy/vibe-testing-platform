@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   ConfirmCriteriaRequestSchema,
+  MADE_UP_USERNAME,
   CreateTestRunRequestSchema,
   SiteAnalysisSchema,
   generateTestDataValue,
   isCredentialKey,
+  isUsernameKey,
   keyWords,
   liveSiteAnalysisOn,
   traceRecordingOn,
@@ -98,5 +100,13 @@ describe("generateTestDataValue", () => {
       expect(generateTestDataValue(key)).toBeNull();
     }
     expect(isCredentialKey("passengerName")).toBe(false);
+  });
+
+  it("recognises username keys, each of which gets a made-up qa_<token> (KI-077)", () => {
+    for (const key of ["newUsername", "user_name", "loginName", "nickname", "userHandle"]) {
+      expect(isUsernameKey(key)).toBe(true);
+      expect(generateTestDataValue(key, { seed: "run_1" })).toMatch(MADE_UP_USERNAME);
+    }
+    for (const key of ["loginUrl", "fullName", "newFullName", "userEmail", "firstName"]) expect(isUsernameKey(key)).toBe(false);
   });
 });

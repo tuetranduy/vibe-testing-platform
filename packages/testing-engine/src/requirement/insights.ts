@@ -10,6 +10,7 @@ import {
   generateTestDataValue,
   isCredentialKey,
   isEmailKey,
+  isUsernameKey,
   type SiteCheck,
   type SitePage,
   type TestDataSuggestion,
@@ -79,8 +80,13 @@ export function validateInsights(src: InsightsSource): RequirementInsights {
     const fromModel = src.output.testData.find((t) => t.key === key && usable(t.value, src.redact));
     // A made-up email (not one the site shows) is the platform's, unique to the run (KI-063): the model suggests the
     // same address every time, and an account registered with it once is "already taken" for every later run.
-    const madeUpEmail = fromModel !== undefined && !(fromModel.fromSite && src.siteRead) && isEmailKey(key);
-    if (fromModel && !madeUpEmail) {
+    const madeUp = fromModel !== undefined && !(fromModel.fromSite && src.siteRead);
+    const madeUpEmail = madeUp && isEmailKey(key);
+    // So is a made-up username (KI-077), unless the requirement names it (an account to log in to): the platform's
+    // qa_<token> is renewed by the generated test, so its rerun signs up with a name nobody has taken.
+    const madeUpUsername =
+      madeUp && !madeUpEmail && isUsernameKey(key) && !namedIn(src.draft.originalText, String(fromModel.value));
+    if (fromModel && !madeUpEmail && !madeUpUsername) {
       let value = typeof fromModel.value === "string" ? fromModel.value.trim() : fromModel.value;
       // A search term must name a product, or the search finds nothing (KI-071: "Lemonade", a gallery heading on a
       // CMS page): a term that is no product link's text is replaced by the first product the pages link to.
@@ -97,10 +103,23 @@ export function validateInsights(src: InsightsSource): RequirementInsights {
       continue;
     }
     const generated = generateTestDataValue(key, { hint, seed: src.seed });
-    const description = madeUpEmail ? String(src.redact(fromModel.description || hint)) : hint;
+    const description = madeUpEmail || madeUpUsername ? String(src.redact(fromModel.description || hint)) : hint;
     if (generated !== null) testData.push({ key, value: generated, description: clip(description || `A value for ${key}`, 300), source: "GENERATED" });
   }
   return { checks, testData };
+}
+
+/** Whether the requirement's text contains `value` as a whole token, case ignored ("log in as Shopper_01"). */
+function namedIn(text: string, value: string): boolean {
+  const v = value.trim().toLowerCase();
+  if (!v) return false;
+  const t = text.toLowerCase();
+  for (let i = t.indexOf(v); i >= 0; i = t.indexOf(v, i + 1)) {
+    const before = t[i - 1];
+    const after = t[i + v.length];
+    if ((before === undefined || !/[\p{L}\p{N}_.@-]/u.test(before)) && (after === undefined || !/[\p{L}\p{N}_@-]/u.test(after))) return true;
+  }
+  return false;
 }
 
 /**

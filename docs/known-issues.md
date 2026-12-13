@@ -97,7 +97,7 @@ makes KI-028's reveal audit moot (no artifact needs a reveal).
 | KI-074 | Medium | Target site | frontends-demo sometimes serves its own Error 500 in the sandbox ("[PATCH] …/store-api/context: <no response> Failed to fetch") | Reported in working tree (2026-11-19): INCONCLUSIVE / SITE_ERROR; the cause is still not known |
 | KI-076 | Medium | LLM quality | The intent prompts (requirement compiler, planner) changed on 2026-11-11 and have not been scored on any model | Partly (2026-11-19): deepseek-flash 37/40 and 17/18; other models need paid keys |
 | KI-075 | High | Requirement analysis | "Verify signup functionality" stops at the sign-in dialog: the site read never opens Sign up, so the criteria guess the sign-up form | Resolved in working tree (2026-11-07) |
-| KI-077 | High | Generated test | The rerun signs up again with the email exploration just registered, so a passing registration ends INCONCLUSIVE | Resolved in working tree (2026-11-19); made-up usernames too |
+| KI-077 | High | Generated test | The rerun signs up again with the email exploration just registered, so a passing registration ends INCONCLUSIVE | Resolved in working tree (2026-11-19); made-up usernames too, including analysis suggestions (2026-12-13) |
 | KI-078 | Medium | LLM quality | The way-there and replanner prompts (2026-11-19) have no eval suite; the quality benchmark has no recorded baseline | Open |
 | KI-088 | High | Exploration | Plans skipped an unseen checkout section and recovery could not see Continue | Fixed locally; live validation open |
 
@@ -1146,6 +1146,16 @@ KI-058–KI-061: [frontends-demo cart → checkout investigation](reviews/run_0m
   name, nickname, handle) gets the platform's `qa_<token>`, new each run and with no model call, and `refreshEmails` gives
   each made-up username a new token on every execution, like the emails. The previous helper source is kept as
   `ACTION_HELPERS_V3_SOURCE` (accepted). Phone numbers are still replayed as they were.
+- **Usernames suggested by requirement analysis (2026-12-13, working tree):** `run_0mxla6j61e3fae65dd42e85af`
+  (ShopVN, "create new account, login with that new account and buy any product") ended with AC-1 and AC-5 INCONCLUSIVE
+  (DISCOVERY_RERUN_DISAGREE). The analysis model suggested `newUsername = "shopper_test_01"`. The fix above applies only
+  to a field without a value, so exploration registered that name. The generated test had no `qa_<token>` to renew. In
+  the rerun, the sign-up was refused ("Tên đăng nhập đã tồn tại", username already exists). The login scenario signed
+  in to exploration's account, which now showed two orders instead of one. `validateInsights` (`requirement/insights.ts`)
+  now handles a made-up username like a made-up email (KI-063): a username key (`isUsernameKey`: username, user name,
+  login name, nickname, handle) whose suggested value is not from the pages read gets the platform's `qa_<token>`. Two
+  values are kept: a username the pages show (a demo account), and one the requirement names, so "log in as tomsmith"
+  still uses tomsmith.
 
 ## KI-078 — The way-there and replanner prompts have no eval suite; the benchmark has no baseline
 - **Severity:** Medium (the prompts decide which control is clicked and how a scenario continues).
