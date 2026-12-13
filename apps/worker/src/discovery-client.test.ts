@@ -211,6 +211,17 @@ describe("Browser Use recovery scout", () => {
     }
   });
 
+  it("a discovery reply that breaks the schema names the failing paths and codes, not their values", async () => {
+    // run_0mxlbjgki5e9eef2a8e33ec82: only "invalid_result" was recorded. An emoji is two UTF-16 units for Zod.
+    const title = "Đặt hàng 🛍️ " + "👕".repeat(40);
+    const reply = { ...response, candidates: [{ ...response.candidates[0], title }] };
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ jobId: input.runId, agentSteps: 79, result: reply }, { status: 202 })));
+    const error = await remote().discover(input, context()).catch((e: unknown) => e);
+    expect(error).toMatchObject({ name: "DiscoveryPortError", failure: "invalid_result", detail: ["result.candidates.0.title: too_big (max 80)"] });
+    expect(JSON.stringify(error)).not.toContain("👕");
+    expect(String((error as Error).message)).not.toContain("👕");
+  });
+
   it("scout reports a busy broker as busy, and its failures do not cool discovery down", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 429 })));
     const client = remote();

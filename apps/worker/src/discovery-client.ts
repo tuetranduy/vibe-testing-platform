@@ -40,9 +40,23 @@ function recoveryRequest(input: unknown) {
   return request;
 }
 
+const MAX_ISSUES = 8;
+
+/**
+ * Why a reply broke the schema, for the fallback warning (KI-103): each issue's path, code and bound, never the value
+ * or Zod's message (which can quote it): "result.candidates.0.title: too_big (max 80)".
+ */
+export function issueSummary(error: z.ZodError): string[] {
+  return error.issues.slice(0, MAX_ISSUES).map((issue) => {
+    const path = issue.path.map(String).join(".") || "(root)";
+    const bound = issue.code === "too_big" ? ` (max ${String(issue.maximum)})` : issue.code === "too_small" ? ` (min ${String(issue.minimum)})` : "";
+    return `${path}: ${issue.code}${bound}`;
+  });
+}
+
 function validateResult<Result extends { runId: string }>(schema: z.ZodType<Result>, value: unknown, runId: string): Result {
   const parsed = schema.safeParse(value);
-  if (!parsed.success) throw new DiscoveryPortError("invalid_result", "Browser Use discovery returned an invalid result");
+  if (!parsed.success) throw new DiscoveryPortError("invalid_result", "Browser Use discovery returned an invalid result", false, issueSummary(parsed.error));
   if (parsed.data.runId !== runId) throw new DiscoveryPortError("invalid_result", "Browser Use discovery returned a mismatched run");
   return parsed.data;
 }
@@ -144,7 +158,7 @@ async function readJob<Result>(response: Response, result: z.ZodType<Result>) {
       throw new DiscoveryPortError("invalid_result", "Browser Use discovery returned invalid JSON");
     }
     const job = z.strictObject({ jobId: z.string(), agentSteps: AgentStepsSchema, result: result.optional() }).safeParse(json);
-    if (!job.success) throw new DiscoveryPortError("invalid_result", "Browser Use discovery returned an invalid job");
+    if (!job.success) throw new DiscoveryPortError("invalid_result", "Browser Use discovery returned an invalid job", false, issueSummary(job.error));
     return job.data;
   } finally {
     await reader.cancel().catch(() => {});

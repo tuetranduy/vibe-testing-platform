@@ -1767,3 +1767,23 @@ replanner and way-there prompts (KI-078).
 - **Not handled:** replans on every new page (`refineArrival`) and the per-action review still cost about a minute per
   page on a slow model; discovery (6.3 min, 1.6M tokens on deepseek-v4-pro) and planning (2 min) count against the
   analysis, not the exploration budget.
+
+## KI-103 — Browser Use discovery results with emoji were refused as invalid, and the worker did not log why
+- **Severity:** Medium (discovery's suggestions are lost and analysis falls back to the page survey; the run goes on).
+- **Where:** `apps/browser-use-discovery/src/discovery_service/protocol.py` (`clean_text`),
+  `apps/worker/src/discovery-client.ts` (`readJob`, `validateResult`), `packages/testing-engine/src/discovery/run-job.ts`.
+- **What:** `run_0mxlbjgki5e9eef2a8e33ec82` (ShopVN, register → log in → order). Discovery ran 79 agent steps
+  (5.5 min), then the worker refused the reply: `discovery.failed` / `invalid_result`. The only log line was
+  `{"failure":"invalid_result"}`, so which check failed was not recorded. One mismatch fits: the job service cut each
+  candidate and finding text to its limit in code points (`text[:limit]`), while the worker's Zod schema measures
+  UTF-16 code units, where an emoji outside the BMP is two. ShopVN's pages are full of emoji (🛍️ 👤 📍 👕): text cut
+  to exactly its limit with an emoji in it is over the limit for the worker, and the whole reply is refused. The same
+  site's discovery succeeded on the previous run, consistent with a failure that depends on what the agent wrote.
+- **Resolved (2026-12-13, working tree):**
+  - `clean_text` keeps the longest prefix of whole characters within the limit in UTF-16 units (`utf16_prefix`). It
+    never splits an emoji. This applies to every text the service bounds: candidates, findings and recovery routes.
+  - A refused reply's `DiscoveryPortError` carries `detail`: each failing check's path, code and bound
+    (`result.candidates.0.title: too_big (max 80)`), never the value or Zod's message. The fallback warning logs it
+    with the error's message (`error`, `issues`), so the admin run logs say why.
+- **Not handled:** the cause of this run's refusal stays unconfirmed. If discovery is refused again, the run's Logs
+  now name the failing paths.

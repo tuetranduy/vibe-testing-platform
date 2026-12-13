@@ -250,7 +250,18 @@ def clean_text(value: Any, limit: int) -> str:
     # every Unicode control (Cc), format (Cf: bidi overrides, zero-width), surrogate, private-use or unassigned char
     text = ''.join(c for c in text if not unicodedata.category(c).startswith('C'))
     text = _WS.sub(' ', text).strip()
-    return text[:limit].rstrip()
+    return utf16_prefix(text, limit).rstrip()
+
+
+def utf16_prefix(text: str, limit: int) -> str:
+    """The longest prefix of whole characters that is at most ``limit`` UTF-16 code units: the worker's Zod schema
+    measures strings that way (an emoji outside the BMP is two), so a cut by code points could exceed its limits."""
+    units = 0
+    for i, c in enumerate(text):
+        units += 2 if ord(c) > 0xFFFF else 1
+        if units > limit:
+            return text[:i]
+    return text
 
 
 def clean_list(values: Any, count: int, limit: int = ITEM_MAX) -> list[str]:

@@ -215,6 +215,23 @@ describe("fixture discovery in the existing survey", () => {
     expect(observe).toHaveBeenCalledWith(expect.anything(), expected.attempted ? expect.any(Number) : null);
   });
 
+  it("logs why a reply was refused: the error's message and its schema paths, never page text", async () => {
+    const warn = vi.fn();
+    const error = new DiscoveryPortError("invalid_result", "Browser Use discovery returned an invalid job", false, [
+      "result.candidates.0.title: too_big (max 80)",
+    ]);
+    const discover = async () => { throw error; };
+    await withAutonomousDiscovery(survey, { fixtureUrl, port: { discover }, logger: { warn } })(context());
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        failure: "invalid_result",
+        error: "Browser Use discovery returned an invalid job",
+        issues: ["result.candidates.0.title: too_big (max 80)"],
+      }),
+      "Browser Use discovery used the survey fallback",
+    );
+  });
+
   it.each([
     [{ status: "PARTIAL", reason: "timeout" }, "TIMED_OUT", "timeout"],
     [{ status: "FAILED", reason: "hard_deadline" }, "TIMED_OUT", "hard_deadline"],

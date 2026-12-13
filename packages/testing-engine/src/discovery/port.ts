@@ -12,7 +12,11 @@ export interface AutonomousDiscoveryPort {
 export type DiscoveryPortFailure = "busy" | "unavailable" | "invalid_result";
 
 export class DiscoveryPortError extends Error {
-  constructor(readonly failure: DiscoveryPortFailure, message: string, readonly notStarted = false) {
+  /**
+   * `detail`: for a refused reply, which checks failed, as schema paths and codes only ("result.candidates.0.title:
+   * too_big (max 80)"), never the values, so the fallback warning can say why without carrying page text.
+   */
+  constructor(readonly failure: DiscoveryPortFailure, message: string, readonly notStarted = false, readonly detail: string[] = []) {
     super(message);
     this.name = "DiscoveryPortError";
   }

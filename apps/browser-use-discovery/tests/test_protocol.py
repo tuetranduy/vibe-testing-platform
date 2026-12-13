@@ -19,6 +19,7 @@ from discovery_service.protocol import (
     parse_recovery_request,
     sanitize_route,
     sanitize_candidates,
+    clean_text,
 )
 
 KNOWN = fixture_paths(SITE_DIR)
@@ -105,6 +106,35 @@ def test_sanitize_bounds_and_control_chars():
     assert len(w.goal) <= 500 and len(w.rationale) <= 300
     assert len(w.expectedBehavior) == 5 and len(w.negativeCases) == 5
     assert len(w.relevantPaths) <= 8 and len(set(w.relevantPaths)) == len(w.relevantPaths)
+
+
+def utf16_len(text):
+    return len(text.encode('utf-16-le')) // 2
+
+
+def test_sanitize_bounds_text_in_utf16_units_like_the_worker():
+    # The worker's Zod schema counts UTF-16 code units, where an emoji is two: text cut to the limit in code points was
+    # longer than the limit there, and the whole result was refused as invalid_result (ShopVN: 🛍️ 👤 📍 👕).
+    c = cand(
+        title='Đặt hàng 🛍️ ' + '👕' * 100,
+        goal='Mua áo thun 👕 và kiểm tra lịch sử đơn hàng 📍 ' + '👤' * 600,
+        rationale='🛍️' * 400,
+        expected_behavior=['Giỏ hàng trống 🛒 ' + '🛒' * 200],
+    )
+    [w] = sanitize_candidates([c], KNOWN)
+    assert utf16_len(w.title) <= 80 and utf16_len(w.goal) <= 500 and utf16_len(w.rationale) <= 300
+    assert all(utf16_len(e) <= 180 for e in w.expectedBehavior)
+    # An emoji is never cut in half: no lone surrogate reaches the wire.
+    for text in (w.title, w.goal, w.rationale, *w.expectedBehavior):
+        text.encode('utf-8')
+    assert w.title.startswith('Đặt hàng 🛍️ 👕')
+
+
+def test_clean_text_keeps_plain_text_up_to_the_limit():
+    assert clean_text('a' * 90, 80) == 'a' * 80
+    assert clean_text('Tên đăng nhập đã tồn tại', 80) == 'Tên đăng nhập đã tồn tại'
+    assert clean_text('ab👕', 3) == 'ab'
+    assert clean_text('ab👕', 4) == 'ab👕'
 
 
 @pytest.mark.parametrize('kw', [

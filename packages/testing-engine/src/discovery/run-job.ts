@@ -316,8 +316,13 @@ export async function runDiscoveryJob<T>(
         };
       }
       const failure = error instanceof DiscoveryPortError ? error.failure : null;
-      discovery!.logger?.warn({ runId: ctx.runId, failure: failure ?? (signal.aborted ? "deadline" : "unavailable") },
-        "Browser Use discovery used the survey fallback");
+      // The port's messages are fixed text and its detail holds schema paths and codes only: safe to log, and the only
+      // record of why a reply was refused (KI-103).
+      discovery!.logger?.warn({
+        runId: ctx.runId,
+        failure: failure ?? (signal.aborted ? "deadline" : "unavailable"),
+        ...(error instanceof DiscoveryPortError && { error: error.message, ...(error.detail.length > 0 && { issues: error.detail }) }),
+      }, "Browser Use discovery used the survey fallback");
       const summary = signal.aborted ? fallback("TIMED_OUT", "worker_deadline", true)
         : failure === "busy" ? fallback("BUSY", "broker_busy", false)
         : failure === "invalid_result" ? fallback("FAILED", "invalid_result", true)
